@@ -1,4 +1,5 @@
 import prepassShader from '../shaders/prepass.wgsl?raw';
+import { radiationMask } from './radiation-variants.ts';
 import { ScenePasses } from './scene-passes.ts';
 import { renderSize } from './render-size.ts';
 import spectrumShader from '../shaders/spectrum.wgsl?raw';
@@ -21,6 +22,7 @@ import geodesicShader from '../shaders/geodesic.wgsl?raw';
 import extensionShader from '../shaders/extension.wgsl?raw';
 import backgroundShader from '../shaders/background.wgsl?raw';
 import { Background } from './background.ts';
+import cubemapMipShader from '../shaders/cubemap-mip.wgsl?raw';
 import { Camera, type CameraMode, type Vec3 } from '../camera/camera.ts';
 import { CameraInput } from '../camera/input.ts';
 import type { Parameters } from '../physics/parameters.ts';
@@ -70,6 +72,7 @@ export class Renderer {
   private realDeltaTime = 0;
   private uniforms?: UniformBuffers;
   private background?: Background;
+  private extensionLoading?: Promise<void>;
   private input?: CameraInput;
   private verifying = false;
   private readonly loading = new AbortController();
@@ -119,10 +122,10 @@ export class Renderer {
       context.configure({ device, format, alphaMode: 'opaque' });
       this.uniforms = new UniformBuffers(device);
       this.prepassUniforms = new UniformBuffers(device);
-      this.callbacks.onLoading('正在加载星空 · 0 / 36');
+      this.callbacks.onLoading('正在加载星空 · 0 / 6');
       const background = await Background.create(device, this.loading.signal, (count) => {
-        if (!this.disposed) this.callbacks.onLoading(`正在加载星空 · ${count} / 36`);
-      });
+        if (!this.disposed) this.callbacks.onLoading(`正在加载星空 · ${count} / 6`);
+      }, `${import.meta.env.BASE_URL}cubemaps/`,cubemapMipShader);
       if (this.disposed) { background.dispose(); return; }
       this.background = background;
       this.callbacks.onLoading('星空已上传，正在编译透镜管线…');
@@ -134,6 +137,9 @@ export class Renderer {
       const post = await PostProcessing.create(device, format, postShader);
       if (this.disposed) { post.dispose(); return; }
       this.post = post;
+
+      if (this.parameters.maximalExtension) await this.loadExtensionBackground();
+      if (this.disposed) return;
 
       // Validate and finish the first submission before reporting readiness.
       device.pushErrorScope('validation');
@@ -227,11 +233,30 @@ export class Renderer {
     this.temporal.reset();
     if (this.disposed) return;
     this.reportStats(performance.now());
-    if (!document.hidden) this.loop?.start();
+    if (!document.hidden && !this.extensionLoading) this.loop?.start();
   };
 
   private readonly frame = (time: number): void => {
     if (this.disposed) return;
+    if (this.parameters.maximalExtension && !this.background!.extensionReady) {
+      this.loop?.pause();
+      this.extensionLoading ??= this.loadExtensionBackground().catch(error => {
+        if (!this.disposed) {
+          this.parameters.maximalExtension = false;
+          this.callbacks.onLoading(`最大延拓星空加载失败：${error instanceof Error ? error.message : String(error)}。已关闭最大延拓，可重新开启以重试。`);
+        }
+      }).finally(() => {
+        this.extensionLoading = undefined;
+        if (this.disposed) return;
+        this.lastFrameTime = undefined;
+        this.realDeltaTime = 0;
+        this.temporal.reset();
+        this.fps.reset(performance.now());
+        this.reportStats(performance.now());
+        if (!document.hidden) this.loop?.start();
+      });
+      return;
+    }
     // Native update evolves the camera using the preceding measured interval.
     const cameraDeltaTime = this.lastFrameTime === undefined ? 0 : this.realDeltaTime;
     this.realDeltaTime = this.lastFrameTime === undefined ? 0 : Math.max(0, (time - this.lastFrameTime) / 1000);
@@ -243,6 +268,14 @@ export class Renderer {
     this.input?.update(cameraDeltaTime);
     this.draw();
   };
+
+  private async loadExtensionBackground(): Promise<void> {
+    this.callbacks.onLoading('正在加载最大延拓星空 · 0 / 30');
+    await this.background!.ensureExtension(count => {
+      if (!this.disposed) this.callbacks.onLoading(`正在加载最大延拓星空 · ${count} / 30`);
+    });
+    if (!this.disposed) this.callbacks.onLoading('WebGPU 运行中');
+  }
 
   private draw(): void {
     this.camera.setMass(this.parameters.massSolar);
@@ -277,7 +310,7 @@ export class Renderer {
       this.background!.bindGroup(this.parameters.background),this.usePrepass,(this.parameters.debugView === 3 || this.parameters.debugView === 4),this.parameters.spatialGrid,
       this.parameters.nativeDebug !== 0 || this.parameters.debugView === 4,
       this.parameters.diskEnabled || this.parameters.jetEnabled || this.parameters.denseStarEnabled,this.parameters.maximalExtension,this.parameters.specializeExtension,
-      this.parameters.debugView === 4 ? 3 : this.parameters.nativeDebug,this.parameters.specializeDiagnostics);
+      this.parameters.debugView === 4 ? 3 : this.parameters.nativeDebug,this.parameters.specializeDiagnostics,radiationMask(this.parameters),this.parameters.specializeRadiation);
     this.post!.encode(encoder, this.context!.getCurrentTexture().createView(), this.parameters, this.temporalFrame.weight, this.postActive);
     device.queue.submit([encoder.finish()]);
   }

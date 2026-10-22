@@ -2,6 +2,11 @@
 // Port the executed DiskColor / JetColor branches (iWhitehole=0/1, iPolarization=0,
 // iUseImageDisk=0). Both modules intentionally share a persistent sampling phase.
 override RADIATION_ENABLED: bool = true;
+// Preserve dynamic visibility / tracing bounds; specialize disabled shading modules.
+// Defaults keep standalone probes and the reference pipeline unchanged.
+override DISK_ENABLED: bool = true;
+override JET_ENABLED: bool = true;
+override DENSE_STAR_ENABLED: bool = true;
 struct RadiationSettings {
     geometry: vec4<f32>, // inner / outer radius, half thickness (Rs), hopper
     material: vec4<f32>, // mu, Eddington accretion rate, disk brightness, opacity
@@ -651,13 +656,13 @@ phase: ptr<function,f32>, thermodynamics: vec2<f32>,
 blackHoleTime: f32, renderTime: f32, settings: RadiationSettings) -> vec4<f32> {
     var result = base;
     let g = settings.geometry; let m = settings.material; let c = settings.color;
-    if (HasDisk(settings)) {
+    if (DISK_ENABLED && HasDisk(settings)) {
         result = DiskColorExtended(result,current.X,previous.X,current.P,previous.P,energy,
         g.x,g.y,g.z,g.w,m.z,m.w,c.x,c.y,thermodynamics.x,c.z,c.w,
         settings.effects.x,thermodynamics.y,1.0,a,Q,outgoing,theta,phase,
         blackHoleTime,renderTime,settings,settings.control.z > 0.5);
     }
-    if (HasJet(settings)) {
+    if (JET_ENABLED && HasJet(settings)) {
         result = JetColor(result,current.X,previous.X,current.P,previous.P,energy,
         g.x,g.y,settings.jet.x,settings.jet.y,c.x,settings.jet.z,m.y,
         settings.jet.w,a,Q,outgoing,phase,blackHoleTime,renderTime,settings);

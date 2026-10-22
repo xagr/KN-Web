@@ -1,4 +1,5 @@
 import type { Parameters } from '../physics/parameters.ts';
+import { radiationVariant } from './radiation-variants.ts';
 
 type GridMode = Parameters['spatialGrid'];
 const GRID_MODES: readonly GridMode[] = [-1, 0, 1, 2];
@@ -8,6 +9,10 @@ export class ScenePasses {
   private readonly device: GPUDevice;
   private readonly pipelines = new Map<string, GPURenderPipeline[]>();
   private readonly diagnosticPipelines = new Map<string, Partial<Record<string, GPURenderPipeline>>>();
+  private readonly radiationPipelines = new Map<string, GPURenderPipeline[]>();
+  private readonly radiationRequests = new Set<string>();
+  private compileRadiation?: (mode: GridMode, mask: number) => Promise<GPURenderPipeline[]>;
+  private disposed = false;
   private textures: GPUTexture[] = [];
   private group?: GPUBindGroup;
   private size = '';
@@ -32,7 +37,7 @@ export class ScenePasses {
     ];
     // Cache the dynamic path plus an extension-off variant for ordinary rendering.
     // Keep dynamic diagnostics available wherever specialization is not selected.
-    // Every pass switches together, without compiling during interaction.
+    // These reference variants are available before rendering starts.
     const referenceVariants = GRID_MODES.flatMap(mode => [false,true].flatMap(diagnostics =>
       [false,true].flatMap(radiation => (diagnostics ? [true] : [false,true]).flatMap(extension =>
         configs.map(config => ({ mode, diagnostics, radiation, extension, diagnostic: -1, ...config }))))));
@@ -64,13 +69,29 @@ export class ScenePasses {
       pipelines[config.entry] = (results[referenceVariants.length+index] as PromiseFulfilledResult<GPURenderPipeline>).value;
       scene.diagnosticPipelines.set(key,pipelines);
     });
+    // Compile only combinations actually used. Publish a complete set atomically;
+    // frames keep using the reference until every pass is ready.
+    scene.compileRadiation = async (mode, mask) => {
+      const compiled = await Promise.allSettled(configs.map(config => device.createRenderPipelineAsync({
+        label: `${config.entry} / grid ${mode} / radiation modules ${mask}`,
+        layout: device.createPipelineLayout({ bindGroupLayouts: config.layouts }),
+        vertex: { module, entryPoint: 'vs_main' },
+        fragment: { module, entryPoint: config.entry, constants: {
+          SPATIAL_GRID_MODE: mode, DIAGNOSTICS_ENABLED: 0, RADIATION_ENABLED: 1,
+          MAXIMAL_EXTENSION_MODE: 0, DIAGNOSTIC_MODE: -1,
+          DISK_ENABLED: Number((mask & 1) !== 0), JET_ENABLED: Number((mask & 2) !== 0), DENSE_STAR_ENABLED: 0,
+        }, targets: config.formats.map(format => ({ format: format as GPUTextureFormat })) },
+      })));
+      for (const result of compiled) if (result.status === 'rejected') throw result.reason;
+      return compiled.map(result => (result as PromiseFulfilledResult<GPURenderPipeline>).value);
+    };
     return scene;
   }
 
   resize(width: number,height: number): void {
     const size = `${width},${height}`;
     if (this.size === size) return;
-    this.dispose(); this.size = size;
+    this.clearAttachments(); this.size = size;
     this.textures = (['rgba32float','rgba16float'] as const).map((format,index) => this.device.createTexture({
       label: index === 0 ? 'Prepass direction × shift / status' : 'Prepass accumulated color',
       size: [width,height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
@@ -78,10 +99,25 @@ export class ScenePasses {
     this.group = this.device.createBindGroup({ layout: this.prepassLayout, entries: this.textures.map((texture,binding) => ({ binding, resource: texture.createView() })) });
   }
 
-  encode(encoder: GPUCommandEncoder, target: GPUTextureView, full: GPUBindGroup, half: GPUBindGroup, background: GPUBindGroup, usePrepass: boolean, lensView = false, gridMode: GridMode = 0, diagnostics = false, radiation = false, extension = false, specializeExtension = true, diagnosticMode: Parameters['nativeDebug'] = 0, specializeDiagnostics = true): void {
+  encode(encoder: GPUCommandEncoder, target: GPUTextureView, full: GPUBindGroup, half: GPUBindGroup, background: GPUBindGroup, usePrepass: boolean, lensView = false, gridMode: GridMode = 0, diagnostics = false, radiation = false, extension = false, specializeExtension = true, diagnosticMode: Parameters['nativeDebug'] = 0, specializeDiagnostics = true, modules = 7, specializeRadiation = true): void {
     // The dynamic variant also provides a like-for-like comparison while off.
     const dynamicExtension = extension || diagnostics || !specializeExtension;
-    const pipelines = this.pipelines.get(`${gridMode},${diagnostics},${radiation},${dynamicExtension}`)!;
+    let pipelines = this.pipelines.get(`${gridMode},${diagnostics},${radiation},${dynamicExtension}`)!;
+    const mask = radiation ? radiationVariant(modules,dynamicExtension,specializeRadiation) : 7;
+    if (mask !== 7 && !this.disposed) {
+      const key = `${gridMode},${mask}`;
+      const cached = this.radiationPipelines.get(key);
+      if (cached) pipelines = cached;
+      else if (!this.radiationRequests.has(key)) {
+        this.radiationRequests.add(key);
+        void this.compileRadiation!(gridMode,mask).then(compiled => {
+          if (!this.disposed) this.radiationPipelines.set(key,compiled);
+        }).catch(() => {
+          // Unsupported compilation keeps the working reference without retrying
+          // each frame. Device-loss reporting remains owned by Renderer.
+        });
+      }
+    }
     const optimized = specializeDiagnostics && diagnostics && usePrepass && !extension
       ? this.diagnosticPipelines.get(`${gridMode},${radiation},${diagnosticMode}`) : undefined;
     if (usePrepass) {
@@ -98,5 +134,10 @@ export class ScenePasses {
     pass.draw(3); pass.end();
   }
 
-  dispose(): void { this.textures.forEach(texture => texture.destroy()); this.textures = []; this.group = undefined; this.size = ''; }
+  private clearAttachments(): void { this.textures.forEach(texture => texture.destroy()); this.textures = []; this.group = undefined; this.size = ''; }
+  dispose(): void {
+    this.disposed = true; this.clearAttachments();
+    this.radiationPipelines.clear(); this.radiationRequests.clear(); this.compileRadiation = undefined;
+    this.pipelines.clear(); this.diagnosticPipelines.clear();
+  }
 }

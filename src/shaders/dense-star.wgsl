@@ -26,6 +26,7 @@ fn DenseStarHermite(t: f32, previous: vec4<f32>, tangent0: vec4<f32>, current: v
 }
 fn DenseStarColor(base: vec4<f32>, current: State, previous: State, a: f32, Q: f32,
     outgoing: bool, sign: f32, dlambda: f32, blackHoleTime: f32, debug: i32, settings: DenseStarSettings) -> vec4<f32> {
+    if (!DENSE_STAR_ENABLED) { return base; }
     var result = base;
     let signedR = DenseStarRadius(settings);
     if (signedR == 0.0) { return result; }

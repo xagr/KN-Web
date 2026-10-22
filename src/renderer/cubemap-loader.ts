@@ -3,9 +3,10 @@ export const CUBE_FILES = ['PosX.jpg', 'NegX.jpg', 'PosY.jpg', 'NegY.jpg', 'PosZ
 export const SKYBOX_NAMES = ['universe0','antiverse0','universe1','antiverse1','universe2','antiverse2'] as const;
 
 export async function loadUniverseFaces(baseUrl: string, maxDimension: number, signal: AbortSignal,
-  onProgress: (completed: number) => void = () => {}): Promise<ImageBitmap[]> {
+  onProgress: (completed: number) => void = () => {},
+  names: readonly (typeof SKYBOX_NAMES[number])[] = SKYBOX_NAMES): Promise<ImageBitmap[]> {
   let completed = 0;
-  const results = await Promise.allSettled(SKYBOX_NAMES.map(name => loadCubeFaces(
+  const results = await Promise.allSettled(names.map(name => loadCubeFaces(
     `${baseUrl}${name}/`,maxDimension,signal,() => onProgress(++completed),
   )));
   const faces = results.flatMap(result => result.status === 'fulfilled' ? result.value : []);
