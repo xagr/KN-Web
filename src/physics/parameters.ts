@@ -9,6 +9,7 @@ export interface Parameters {
   holeCount: number;
   binaryTime: number;
   binarySpeed: number;
+  separated: boolean;
   maximalExtension: boolean;
   specializeExtension: boolean;
   specializeRadiation: boolean;
@@ -84,6 +85,7 @@ export const DEFAULT_PARAMETERS: Readonly<Parameters> = Object.freeze({
   scene: 'single', holes: DEFAULT_HOLES, holeCount: 3, binaryTime: 0, binarySpeed: 8,
   // Native Application.cpp startup configuration: inner > outer and rate below
   // the jet visibility threshold. Preserve these values and the existing sky.
+  separated: true,
   maximalExtension: false, specializeExtension: true, specializeDiagnostics: true, specializeRadiation: true, universeSign: 1, universeIndex: 0,
   denseStarEnabled: false, denseStarRadius: 0,
   denseStarBlackbodyIntensityExponent: 4, denseStarRedshiftColorExponent: 1,

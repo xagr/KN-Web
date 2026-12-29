@@ -72,7 +72,7 @@ export function bindControls(parameters: Parameters, actions: { reset?: () => vo
     }
   };
   syncSizeControls();
-  for (const key of ['imaginaryCharge', 'maximalExtension', 'specializeExtension', 'specializeDiagnostics', 'specializeRadiation', 'denseStarEnabled', 'diskEnabled', 'jetEnabled', 'manualVelocity', 'fitWindow', 'prepass', 'frequencyShift', 'postProcessing', 'taa', 'bloom'] as const) {
+  for (const key of ['separated', 'imaginaryCharge', 'maximalExtension', 'specializeExtension', 'specializeDiagnostics', 'specializeRadiation', 'denseStarEnabled', 'diskEnabled', 'jetEnabled', 'manualVelocity', 'fitWindow', 'prepass', 'frequencyShift', 'postProcessing', 'taa', 'bloom'] as const) {
     const input = document.querySelector<HTMLInputElement>(`[data-toggle="${key}"]`)!;
     input.checked = parameters[key];
     input.addEventListener('change', () => {
@@ -120,6 +120,7 @@ export function bindControls(parameters: Parameters, actions: { reset?: () => vo
   return {
     sync: () => {
       syncSystem();
+      document.querySelector<HTMLInputElement>('#separated')!.checked = parameters.separated;
       document.querySelector<HTMLInputElement>('#imaginary-charge')!.checked = parameters.imaginaryCharge;
       document.querySelector<HTMLInputElement>('[data-toggle="maximalExtension"]')!.checked = parameters.maximalExtension;
       syncPreset();

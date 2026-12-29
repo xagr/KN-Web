@@ -100,9 +100,13 @@ fn fs_composite(input: VertexOutput) -> @location(0) vec4<f32> {
         shift = length(data.distortion.xyz);
         direction = data.distortion.xyz/(shift+1e-9);
     }
+    return CompositeLens(input.uv,textureUv,data,direction,shift);
+}
+
+fn CompositeLens(uv: vec2f, textureUv: vec2f, data: PrepassOutput, direction: vec3f, shift: f32) -> vec4f {
     let status = data.distortion.w;
     let isSky = (status > 0.5 && status < 2.5) || status > 3.5;
-    let sampleDirection = select(ScreenDirection(input.uv),direction,isSky && shift > 1e-9);
+    let sampleDirection = select(ScreenDirection(uv),direction,isSky && shift > 1e-9);
     // Derivatives are evaluated after divergent retracing reconverges.
     var sky = SampleSceneBackground(sampleDirection,status);
     // The override is uniform: diagnostic derivatives still run after tracing

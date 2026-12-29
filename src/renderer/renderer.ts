@@ -46,6 +46,7 @@ export interface RendererStats {
   prepassHeight: number;
   prepassEnabled: boolean;
   fps: number | null;
+  integrator: string;
   temporalWeight: number | null;
   observerStatus: string;
   time: number;
@@ -155,12 +156,22 @@ export class Renderer {
       if (this.parameters.scene === 'single' && this.parameters.maximalExtension) await this.loadExtensionBackground();
       if (this.disposed) return;
       // Controls can change while the initial 92 pipelines compile.
-      const key = optionalKey(this.parameters);
-      if (key) {
-        await this.loadScene(key);
-        if (key === optionalKey(this.parameters)) {
+      this.camera.setMass(this.parameters.massSolar);
+      // Resolve again after each async load so a control change never draws
+      // the first frame with an incompatible pipeline.
+      while (!this.disposed) {
+        const key = optionalKey(this.parameters,this.camera.position);
+        if (!key || this.optional.has(key)) {
           this.activeKey = key;
           this.activeScene = this.optional.get(key);
+          break;
+        }
+        try {
+          await this.loadScene(key);
+        } catch (error) {
+          if (!key.startsWith('separated')) throw error;
+          console.warn('分离变量管线加载失败，改用哈密顿 + RK4',error);
+          this.parameters.separated = false;
         }
       }
       if (this.disposed) return;
@@ -267,7 +278,10 @@ export class Renderer {
   private readonly frame = (time: number): void => {
     if (this.disposed) return;
     const p = this.parameters;
-    const key = optionalKey(p);
+    // Select the exterior solver using the position we will actually draw.
+    this.camera.setMass(p.massSolar);
+    this.input?.update(this.lastFrameTime === undefined ? 0 : this.realDeltaTime);
+    const key = optionalKey(p,this.camera.position);
     const needScene = key !== '' && !this.optional.has(key);
     const needSky = p.scene === 'single' && p.maximalExtension && !this.background!.extensionReady;
     if (needScene || needSky) {
@@ -275,8 +289,9 @@ export class Renderer {
       this.sceneLoading ??= (needScene ? this.loadScene(key) : this.loadExtensionBackground()).catch(error => {
         if (!this.disposed) {
           if (needScene) {
-            if (optionalKey(p) === key) {
-              if (p.scene === 'single') p.imaginaryCharge = false;
+            if (optionalKey(p,this.camera.position) === key) {
+              if (key.startsWith('separated')) p.separated = false;
+              else if (p.scene === 'single') p.imaginaryCharge = false;
               else p.scene = 'single';
             }
             this.callbacks.onLoading(`场景加载失败：${error instanceof Error ? error.message : String(error)}。可重新选择以重试。`);
@@ -308,13 +323,13 @@ export class Renderer {
         this.camera.enterObserverMode();
         this.callbacks.onCameraMode(this.camera.mode);
       }
+      this.activeScene?.releasePhases();
       this.activeKey = key;
       this.activeScene = this.optional.get(key);
+      this.fps.reset(time);
       this.temporal.reset();
       this.universe.reset();
     }
-    // Native update evolves the camera using the preceding measured interval.
-    const cameraDeltaTime = this.lastFrameTime === undefined ? 0 : this.realDeltaTime;
     this.realDeltaTime = this.lastFrameTime === undefined ? 0 : Math.max(0, (time - this.lastFrameTime) / 1000);
     this.deltaTime = Math.min(0.05,this.realDeltaTime);
     this.lastFrameTime = time;
@@ -331,8 +346,6 @@ export class Renderer {
       this.lastHoles = p.holes;
       this.lastCount = p.holeCount;
     }
-    this.camera.setMass(this.parameters.massSolar);
-    this.input?.update(cameraDeltaTime);
     this.draw();
   };
 
@@ -401,6 +414,8 @@ export class Renderer {
       width: this.canvas.width, height: this.canvas.height,
       prepassWidth: this.halfSize[0], prepassHeight: this.halfSize[1], prepassEnabled: this.usePrepass,
       fps: this.fps.value,
+      integrator: this.parameters.debugView !== 3 && this.parameters.debugView !== 4 ? '—'
+        : this.activeKey.startsWith('separated') ? '分离变量' : '哈密顿 + RK4',
       temporalWeight: this.postActive && this.parameters.taa ? this.temporalFrame.weight : null,
       observerStatus: this.trajectory ? (this.trajectory.stopped ? '四维轨迹已到当前可追踪范围边界；重置相机可重新出发。'
         : `四维轨迹${this.parameters.timeRate === 0 ? '已暂停' : '运行中'} · 固有时间 ${this.trajectory.properTime.toFixed(3)} Rs/c`) : '',

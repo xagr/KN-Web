@@ -12,6 +12,7 @@ const prepassResolution = document.querySelector<HTMLElement>('#prepass-resoluti
 const resolution = document.querySelector<HTMLElement>('#resolution')!;
 const taaWeight = document.querySelector<HTMLElement>('#taa-weight')!;
 const observerStatus = document.querySelector<HTMLElement>('#observer-status')!;
+const integrator = document.querySelector<HTMLElement>('#integrator')!;
 const fps = document.querySelector<HTMLElement>('#fps')!;
 const retry = document.querySelector<HTMLButtonElement>('#retry')!;
 const position = document.querySelector<HTMLElement>('#position')!;
@@ -52,6 +53,7 @@ function start(): void {
   adapter.textContent = '等待设备';
   resolution.textContent = '—';
   prepassResolution.textContent = '—';
+  integrator.textContent = '—';
   showFps(null);
   taaWeight.textContent = '—';
   retry.hidden = true;
@@ -70,6 +72,7 @@ function start(): void {
       resolution.textContent = `${stats.width} × ${stats.height}`;
       prepassResolution.textContent = stats.prepassEnabled ? `${stats.prepassWidth} × ${stats.prepassHeight}` : '关闭 · 全分辨率追踪';
       showFps(stats.fps);
+      integrator.textContent = stats.integrator;
       taaWeight.textContent = stats.temporalWeight === null ? '关闭' : `${(stats.temporalWeight*100).toFixed(2)}% 当前帧`;
       observerStatus.textContent = stats.observerStatus;
       position.textContent = stats.position.map((value) => value.toFixed(2)).join(', ');

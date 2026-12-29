@@ -72,7 +72,7 @@ export function bindSystems(p: Parameters, signal: AbortSignal, reset?: () => vo
     for (const id of ['emission-controls','extension-controls','dense-star-controls','observer-controls']) {
       document.querySelector<HTMLElement>('#'+id)!.hidden = !single;
     }
-    for (const id of ['preset','charge','spin','imaginary-charge','magnetic-charge','observer-mode',
+    for (const id of ['separated','preset','charge','spin','imaginary-charge','magnetic-charge','observer-mode',
       'manual-velocity','velocity-x','velocity-y','velocity-z','spatial-grid','specialize-extension',
       'specialize-diagnostics','specialize-radiation']) document.querySelector<HTMLInputElement | HTMLSelectElement>('#'+id)!.disabled = !single;
     for (const value of [2,5]) {
