@@ -112,7 +112,7 @@ fn Shape(x: f32, Alpha: f32, Beta: f32) -> f32 {
 
 fn GetKeplerianAngularVelocity(Radius: f32, Rs: f32, PhysicalSpinA: f32, PhysicalQ: f32) -> f32 {
     var M: f32 = 0.5 * Rs;
-    var Mr_minus_Q2: f32 = M * Radius - PhysicalQ * PhysicalQ;
+    var Mr_minus_Q2: f32 = M * Radius - MetricQ2(PhysicalQ);
     if (Mr_minus_Q2 < 0.0) { return 0.0; }
     var sqrt_Term: f32 = sqrt(Mr_minus_Q2);
     var denominator: f32 = Radius * Radius + PhysicalSpinA * sqrt_Term;
@@ -297,7 +297,7 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
 
                         var inv_r: f32 = 1.0 / max(1e-6, PosR);
                         var inv_r2: f32 = inv_r * inv_r;
-                        var V_pot: f32 = inv_r - (PhysicalQ * PhysicalQ) * inv_r2;
+                        var V_pot: f32 = inv_r - MetricQ2(PhysicalQ) * inv_r2;
 
                         var g_tt: f32 = -(1.0 - V_pot);
                         var g_tphi: f32 = -PhysicalSpinA * V_pot;

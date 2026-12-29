@@ -13,7 +13,7 @@ fn DebugInitialMomentum(P_cov: vec4<f32>, X: vec4<f32>, ObserverMode: i32, unive
         var r: f32 = geo.r; var r2: f32 = geo.r2; var a: f32 = PhysicalSpinA; var a2: f32 = geo.a2;
         var y_phys: f32 = X.y; 
         var rho2: f32 = r2 + a2 * (y_phys * y_phys) / (r2 + 1e-9);
-        var Q2: f32 = PhysicalQ * PhysicalQ;
+        var Q2: f32 = MetricQ2(PhysicalQ);
         var MassChargeTerm: f32 = 2.0 * CONST_M * r - Q2;
         var Xi: f32 = sqrt(max(0.0, MassChargeTerm * (r2 + a2)));
         var DenomPhi: f32 = rho2 * (MassChargeTerm + Xi);

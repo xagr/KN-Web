@@ -120,17 +120,25 @@ export class ScenePasses {
     }
     const optimized = specializeDiagnostics && diagnostics && usePrepass && !extension
       ? this.diagnosticPipelines.get(`${gridMode},${radiation},${diagnosticMode}`) : undefined;
+    const composite = usePrepass || lensView;
+    this.encodePrepared(encoder,target,full,half,background,usePrepass,composite,
+      optimized?.fs_prepass ?? pipelines[1],composite ? optimized?.fs_composite ?? pipelines[2] : pipelines[0]);
+  }
+
+  encodePrepared(encoder: GPUCommandEncoder, target: GPUTextureView, full: GPUBindGroup,
+    half: GPUBindGroup, background: GPUBindGroup, usePrepass: boolean, composite: boolean,
+    prepass: GPURenderPipeline, output: GPURenderPipeline): void {
     if (usePrepass) {
       const pass = encoder.beginRenderPass({ label: 'Half resolution KN prepass', colorAttachments: this.textures.map(texture => ({
         view: texture.createView(), clearValue: { r: 0,g: 0,b: 0,a: 0 }, loadOp: 'clear', storeOp: 'store',
       })) });
-      pass.setPipeline(optimized?.fs_prepass ?? pipelines[1]); pass.setBindGroup(0,half); pass.draw(3); pass.end();
+      pass.setPipeline(prepass); pass.setBindGroup(0,half); pass.draw(3); pass.end();
     }
     const pass = encoder.beginRenderPass({ label: usePrepass ? 'Full resolution KN composite' : 'Full resolution trace / diagnostic',
       colorAttachments: [{ view: target, clearValue: { r: 0,g: 0,b: 0,a: 1 }, loadOp: 'clear', storeOp: 'store' }],
     });
-    pass.setPipeline((usePrepass || lensView ? optimized?.fs_composite : undefined) ?? pipelines[usePrepass || lensView ? 2 : 0]); pass.setBindGroup(0,full); pass.setBindGroup(1,background);
-    if (usePrepass || lensView) pass.setBindGroup(2,this.group!);
+    pass.setPipeline(output); pass.setBindGroup(0,full); pass.setBindGroup(1,background);
+    if (composite) pass.setBindGroup(2,this.group!);
     pass.draw(3); pass.end();
   }
 

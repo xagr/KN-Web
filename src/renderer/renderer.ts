@@ -1,3 +1,5 @@
+import { OptionalScene, optionalKey } from './optional-scenes.ts';
+import singleScreen from '../shaders/single-screen.wgsl?raw';
 import prepassShader from '../shaders/prepass.wgsl?raw';
 import { radiationMask } from './radiation-variants.ts';
 import { ScenePasses } from './scene-passes.ts';
@@ -30,6 +32,12 @@ import { UniverseState } from '../physics/universe-state.ts';
 import { UniformBuffers } from './buffers.ts';
 import { WEBGPU_REQUIREMENTS } from './webgpu-support.ts';
 import { FrameLoop, CompletedFpsCounter } from './frame-loop.ts';
+
+function sceneSource(screen = singleScreen): string {
+  return [commonShader,geometryShader,coordinatesShader,diagnosticsShader,gridShader,emissionShader,
+    denseStarShader,geodesicShader,extensionShader,backgroundShader,spectrumShader,hdrShader,
+    fullscreenShader,screen,prepassShader].join('\n');
+}
 
 export interface RendererStats {
   width: number;
@@ -72,7 +80,13 @@ export class Renderer {
   private realDeltaTime = 0;
   private uniforms?: UniformBuffers;
   private background?: Background;
-  private extensionLoading?: Promise<void>;
+  private readonly optional = new Map<string,OptionalScene>();
+  private activeKey = '';
+  private activeScene?: OptionalScene;
+  private lastHoles?: Parameters['holes'];
+  private lastCount = 0;
+  private lastBinaryTime = 0;
+  private sceneLoading?: Promise<void>;
   private input?: CameraInput;
   private verifying = false;
   private readonly loading = new AbortController();
@@ -81,6 +95,7 @@ export class Renderer {
   private temporalFrame = { weight: 1, jitter: [0, 0] as [number, number] };
   private postActive = false;
   private trajectory?: ObserverTrajectory;
+  private suspendedTrajectory?: ObserverTrajectory;
   private readonly universe = new UniverseState();
 
   constructor(
@@ -130,15 +145,24 @@ export class Renderer {
       this.background = background;
       this.callbacks.onLoading('星空已上传，正在编译透镜管线…');
 
-      this.scene = await ScenePasses.create(device,this.uniforms.layout,this.background.layout,
-        [commonShader,geometryShader,coordinatesShader,diagnosticsShader,gridShader,emissionShader,denseStarShader,geodesicShader,extensionShader,backgroundShader,spectrumShader,hdrShader,fullscreenShader,prepassShader].join('\n'));
+      this.scene = await ScenePasses.create(device,this.uniforms.layout,this.background.layout,sceneSource());
       if (this.disposed) { this.scene.dispose(); return; }
 
       const post = await PostProcessing.create(device, format, postShader);
       if (this.disposed) { post.dispose(); return; }
       this.post = post;
 
-      if (this.parameters.maximalExtension) await this.loadExtensionBackground();
+      if (this.parameters.scene === 'single' && this.parameters.maximalExtension) await this.loadExtensionBackground();
+      if (this.disposed) return;
+      // Controls can change while the initial 92 pipelines compile.
+      const key = optionalKey(this.parameters);
+      if (key) {
+        await this.loadScene(key);
+        if (key === optionalKey(this.parameters)) {
+          this.activeKey = key;
+          this.activeScene = this.optional.get(key);
+        }
+      }
       if (this.disposed) return;
 
       // Validate and finish the first submission before reporting readiness.
@@ -150,8 +174,8 @@ export class Renderer {
       if (this.disposed) return;
       await this.verifyUniforms();
       if (this.disposed) return;
-      this.input = new CameraInput(this.canvas, this.camera, this.callbacks.onCameraMode, () => this.parameters.observerMode === -1, {
-        toggle: () => { this.parameters.observerMode = this.parameters.observerMode === -1 ? 0 : -1;this.prepareTrajectory(); },
+      this.input = new CameraInput(this.canvas, this.camera, this.callbacks.onCameraMode, () => this.parameters.scene === 'single' && this.parameters.observerMode === -1, {
+        toggle: () => { if (this.parameters.scene !== 'single') return; this.parameters.observerMode = this.parameters.observerMode === -1 ? 0 : -1;this.prepareTrajectory(); },
         scroll: notches => { this.parameters.observerThrust = scrollObserverThrust(this.parameters.observerThrust,notches); },
       });
       this.callbacks.onCameraMode(this.camera.mode);
@@ -184,6 +208,8 @@ export class Renderer {
     this.input?.dispose();
     this.uniforms?.dispose();
     this.prepassUniforms?.dispose();
+    for (const scene of this.optional.values()) scene.dispose();
+    this.optional.clear();
     this.scene?.dispose();
     this.background?.dispose();
     this.post?.dispose();
@@ -213,8 +239,10 @@ export class Renderer {
     this.input?.clear();
     this.camera.setMass(this.parameters.massSolar);
     this.camera.reset();
+    if (this.parameters.scene !== 'single') this.camera.teleportOrbit(0,73,32);
     this.temporal.reset();
     this.trajectory = undefined;
+    this.suspendedTrajectory = undefined;
     this.universe.reset();
     this.callbacks.onCameraMode(this.camera.mode);
   }
@@ -233,20 +261,32 @@ export class Renderer {
     this.temporal.reset();
     if (this.disposed) return;
     this.reportStats(performance.now());
-    if (!document.hidden && !this.extensionLoading) this.loop?.start();
+    if (!document.hidden && !this.sceneLoading) this.loop?.start();
   };
 
   private readonly frame = (time: number): void => {
     if (this.disposed) return;
-    if (this.parameters.maximalExtension && !this.background!.extensionReady) {
+    const p = this.parameters;
+    const key = optionalKey(p);
+    const needScene = key !== '' && !this.optional.has(key);
+    const needSky = p.scene === 'single' && p.maximalExtension && !this.background!.extensionReady;
+    if (needScene || needSky) {
       this.loop?.pause();
-      this.extensionLoading ??= this.loadExtensionBackground().catch(error => {
+      this.sceneLoading ??= (needScene ? this.loadScene(key) : this.loadExtensionBackground()).catch(error => {
         if (!this.disposed) {
+          if (needScene) {
+            if (optionalKey(p) === key) {
+              if (p.scene === 'single') p.imaginaryCharge = false;
+              else p.scene = 'single';
+            }
+            this.callbacks.onLoading(`场景加载失败：${error instanceof Error ? error.message : String(error)}。可重新选择以重试。`);
+            return;
+          }
           this.parameters.maximalExtension = false;
           this.callbacks.onLoading(`最大延拓星空加载失败：${error instanceof Error ? error.message : String(error)}。已关闭最大延拓，可重新开启以重试。`);
         }
       }).finally(() => {
-        this.extensionLoading = undefined;
+        this.sceneLoading = undefined;
         if (this.disposed) return;
         this.lastFrameTime = undefined;
         this.realDeltaTime = 0;
@@ -257,6 +297,22 @@ export class Renderer {
       });
       return;
     }
+    if (this.activeKey !== key) {
+      if (p.scene !== 'single' && this.trajectory) {
+        this.suspendedTrajectory = this.trajectory;
+        this.trajectory = undefined;
+        this.callbacks.onCameraMode(this.camera.mode);
+      } else if (p.scene === 'single' && this.suspendedTrajectory) {
+        this.trajectory = this.suspendedTrajectory;
+        this.suspendedTrajectory = undefined;
+        this.camera.enterObserverMode();
+        this.callbacks.onCameraMode(this.camera.mode);
+      }
+      this.activeKey = key;
+      this.activeScene = this.optional.get(key);
+      this.temporal.reset();
+      this.universe.reset();
+    }
     // Native update evolves the camera using the preceding measured interval.
     const cameraDeltaTime = this.lastFrameTime === undefined ? 0 : this.realDeltaTime;
     this.realDeltaTime = this.lastFrameTime === undefined ? 0 : Math.max(0, (time - this.lastFrameTime) / 1000);
@@ -264,10 +320,30 @@ export class Renderer {
     this.lastFrameTime = time;
     this.elapsedTime += this.deltaTime;
     this.simulationTime += this.parameters.timeRate*this.realDeltaTime;
+    if (p.scene === 'binary') {
+      const next = Math.max(-512,Math.min(384,p.binaryTime+p.binarySpeed*p.timeRate*this.realDeltaTime));
+      if (this.lastBinaryTime !== next) this.temporal.reset();
+      this.lastBinaryTime = next;
+      p.binaryTime = next;
+    }
+    if (p.scene === 'multiple' && (this.lastHoles !== p.holes || this.lastCount !== p.holeCount)) {
+      this.temporal.reset();
+      this.lastHoles = p.holes;
+      this.lastCount = p.holeCount;
+    }
     this.camera.setMass(this.parameters.massSolar);
     this.input?.update(cameraDeltaTime);
     this.draw();
   };
+
+  private async loadScene(key: string): Promise<void> {
+    this.callbacks.onLoading('正在准备场景并编译透镜管线…');
+    const scene = await OptionalScene.create(key,this.device!,this.uniforms!,this.prepassUniforms!,
+      this.background!.layout,this.scene!,sceneSource,this.loading.signal,import.meta.env.BASE_URL);
+    if (this.disposed) { scene.dispose(); return; }
+    this.optional.set(key,scene);
+    this.callbacks.onLoading('WebGPU 运行中');
+  }
 
   private async loadExtensionBackground(): Promise<void> {
     this.callbacks.onLoading('正在加载最大延拓星空 · 0 / 30');
@@ -298,7 +374,7 @@ export class Renderer {
     if (this.trajectory) this.trajectory.acceleration = observerAcceleration(this.input?.thrustAxes() ?? [0,0,0],this.camera.basis(),this.parameters.observerThrust);
     this.temporalFrame = advanceObserverFrame(this.temporal,this.camera.basis(),this.parameters,
       this.realDeltaTime,this.postActive && this.parameters.taa,this.trajectory);
-    this.universe.update(this.trajectory?.state ?? this.camera.position,this.parameters,this.trajectory?.sign);
+    if (this.parameters.scene === 'single') this.universe.update(this.trajectory?.state ?? this.camera.position,this.parameters,this.trajectory?.sign);
     this.updateUniforms();
     // Keep uploads and submission synchronous and ordered on the same queue:
     // frame N reads its uniforms/history before frame N+1 overwrites them.
@@ -306,7 +382,10 @@ export class Renderer {
     this.prepassUniforms!.upload();
 
     const encoder = device.createCommandEncoder({ label: 'Fullscreen frame' });
-    this.scene!.encode(encoder,this.post!.scene.createView(),this.uniforms!.bindGroup,this.prepassUniforms!.bindGroup,
+    if (this.activeScene && (this.parameters.debugView === 3 || this.parameters.debugView === 4)) {
+      this.activeScene.encode(device,this.scene!,encoder,this.post!.scene.createView(),
+        this.background!.bindGroup(this.parameters.background),this.parameters);
+    } else this.scene!.encode(encoder,this.post!.scene.createView(),this.uniforms!.bindGroup,this.prepassUniforms!.bindGroup,
       this.background!.bindGroup(this.parameters.background),this.usePrepass,(this.parameters.debugView === 3 || this.parameters.debugView === 4),this.parameters.spatialGrid,
       this.parameters.nativeDebug !== 0 || this.parameters.debugView === 4,
       this.parameters.diskEnabled || this.parameters.jetEnabled || this.parameters.denseStarEnabled,this.parameters.maximalExtension,this.parameters.specializeExtension,
@@ -339,7 +418,7 @@ export class Renderer {
   }
 
   boostObserver(direction: BoostDirection): boolean {
-    if (this.disposed || this.parameters.observerMode !== -1) return false;
+    if (this.disposed || this.parameters.scene !== 'single' || this.parameters.observerMode !== -1) return false;
     this.prepareTrajectory();
     const p = this.parameters;
     return this.trajectory!.boost(p.boostRapidity,direction,this.camera.basis(),p.spin*.5,p.charge*.5);
@@ -347,7 +426,7 @@ export class Renderer {
 
   private prepareTrajectory(): void {
     const p = this.parameters;
-    if (p.observerMode !== -1) {
+    if (p.scene !== 'single' || p.observerMode !== -1) {
       if (this.trajectory) {
         this.trajectory = undefined;
         this.callbacks.onCameraMode(this.camera.mode);
@@ -355,10 +434,11 @@ export class Renderer {
       return;
     }
     if (this.trajectory) {
+      this.trajectory.setCharges(p.spin*.5,p.charge*.5,p.magneticCharge*.5,p.imaginaryCharge);
       if (this.trajectory.extensionEnabled !== p.maximalExtension) this.trajectory.stopped = false;
       if (!p.maximalExtension && this.trajectory.sign < 0) {
         const position = this.trajectory.state.slice(0,3) as Vec3;
-        this.trajectory.initialize(position,[0,0,0],p.spin*.5,p.charge*.5);
+        this.trajectory.initialize(position,[0,0,0],p.spin*.5,p.charge*.5,1,p.magneticCharge*.5,p.imaginaryCharge);
       } else if (p.maximalExtension && this.trajectory.sign !== p.universeSign) {
         this.trajectory.sign = p.universeSign;
         this.trajectory.stopped = false;
@@ -369,7 +449,8 @@ export class Renderer {
     if (!this.trajectory) {
       this.trajectory = new ObserverTrajectory();
       const velocity: Vec3 = p.manualVelocity ? [p.velocityX,p.velocityY,p.velocityZ] : this.temporal.cameraVelocity();
-      this.trajectory.initialize(this.camera.position,velocity,p.spin*.5,p.charge*.5,p.maximalExtension ? p.universeSign : 1);
+      this.trajectory.initialize(this.camera.position,velocity,p.spin*.5,p.charge*.5,
+        p.maximalExtension ? p.universeSign : 1,p.magneticCharge*.5,p.imaginaryCharge);
       this.trajectory.extensionEnabled = p.maximalExtension;
       this.camera.enterObserverMode();
       this.callbacks.onCameraMode(this.camera.mode);

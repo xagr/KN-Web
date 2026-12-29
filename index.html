@@ -30,6 +30,45 @@
           <div><dt>相机模式</dt><dd id="camera-mode" role="status" aria-live="polite">轨道模式</dd></div>
         </dl>
         <div class="controls">
+          <label for="scene">黑洞场景</label>
+          <select id="scene">
+            <option value="single">单黑洞</option>
+            <option value="binary">双黑洞 · 旋近与合并</option>
+            <option value="multiple">多黑洞 · 自定义静态</option>
+          </select>
+        </div>
+        <div id="system-panel" hidden>
+          <div id="binary-panel" hidden>
+            <p class="note">NPGS 等质量双洞，初距 8 Rs，自旋均为 0.3。模拟时刻为质心坐标时，画面包含光行时延。速度受时间倍率控制。</p>
+            <div class="controls">
+              <label for="binary-time">时刻 / M</label><input id="binary-time" type="number" min="-512" max="384" step="1" />
+              <label for="binary-speed">播放速度 M/s</label><input id="binary-speed" type="number" step="1" />
+            </div>
+            <div class="actions">
+              <button id="binary-pause" type="button">暂停</button>
+              <button id="binary-reset" type="button">回到初始时刻</button>
+            </div>
+          </div>
+          <div id="multiple-panel" hidden>
+            <div class="controls">
+              <label for="hole-count">黑洞数量</label>
+              <select id="hole-count"><option>2</option><option>3</option><option>4</option></select>
+              <label for="hole-index">编辑黑洞</label><select id="hole-index">
+                <option value="0">黑洞 1</option><option value="1">黑洞 2</option>
+                <option value="2">黑洞 3</option><option value="3">黑洞 4</option>
+              </select>
+              <label for="hole-mass">质量 / 参考质量</label><input id="hole-mass" type="number" data-hole="mass" step="0.1" />
+              <label for="hole-spin">自旋 a*</label><input id="hole-spin" type="number" data-hole="spin" step="0.05" />
+              <label for="hole-charge">电荷 Q*</label><input id="hole-charge" type="number" data-hole="charge" step="0.05" />
+              <label for="hole-x">X / Rs</label><input id="hole-x" type="number" data-hole="x" step="0.5" />
+              <label for="hole-y">Y / Rs</label><input id="hole-y" type="number" data-hole="y" step="0.5" />
+              <label for="hole-z">Z / Rs</label><input id="hole-z" type="number" data-hole="z" step="0.5" />
+            </div>
+          </div>
+          <div class="actions"><button type="button" id="system-view">居中观察 · 32 Rs</button></div>
+          <p class="note">各洞共用下方质量对应的参考 Rs。使用静态观者和联合引力场近似，单洞的物质、空间网格、延拓与四维控制暂停。</p>
+        </div>
+        <div class="controls">
           <label for="debug-view">预览</label>
           <select id="debug-view">
             <option value="3">KN 引力透镜</option>
@@ -72,6 +111,8 @@
           <label for="mass">质量 M / M☉</label><input id="mass" data-parameter="massSolar" type="number" step="any" />
           <label for="spin">自旋 a*</label><input id="spin" data-parameter="spin" type="number" step="0.01" />
           <label for="charge">电荷 Q*</label><input id="charge" data-parameter="charge" type="number" step="0.01" />
+          <label for="magnetic-charge">磁荷 P*</label><input id="magnetic-charge" data-parameter="magneticCharge" type="number" step="0.01" />
+          <label for="imaginary-charge" title="度规使用 −(Q*² + P*²)，观者荷质力反号。强场建议提高质量系数。">虚电荷与虚磁荷</label><input id="imaginary-charge" data-toggle="imaginaryCharge" type="checkbox" />
           <label for="observer-mode">物理观者</label>
           <select id="observer-mode">
             <option value="-1">四维轨迹观者</option><option value="0">静态观者</option><option value="1">自由落体观者</option>
@@ -143,7 +184,7 @@
           </div>
           <p class="note">勾选后将半径设为 2 Rs 可观察表面；0 表示无表面。有视界时半径须大于外视界，裸奇点允许任意非零半径。负半径表面需开启最大延拓，并满足原裸奇点启用规则。原模型以 6000 K 叠加噪声温度，自转随时间倍率演化；表面遮挡其后的天空、盘与喷流。原诊断 5 显示表面棋盘格。</p>
         </details>
-        <details class="post-controls" open>
+        <details class="post-controls" id="observer-controls" open>
           <summary>四维观者控制</summary>
           <div class="controls">
             <label for="observer-thrust">固有加速度 / (c²/Rs)</label><input id="observer-thrust" data-parameter="observerThrust" type="number" min="0" step="0.1" />

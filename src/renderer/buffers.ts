@@ -28,6 +28,13 @@ export class UniformBuffers {
     });
   }
 
+  withSystem(layout: GPUBindGroupLayout, system: GPUBuffer, orbit: GPUBuffer): GPUBindGroup {
+    const buffers = [...this.buffers,system,orbit];
+    return this.device.createBindGroup({ layout,
+      entries: buffers.map((buffer,binding) => ({ binding, resource: { buffer } })),
+    });
+  }
+
   upload(): void {
     [this.data.game, this.data.blackHole, this.data.camera, this.data.emission].forEach((values, index) => {
       this.device.queue.writeBuffer(this.buffers[index], 0, values);

@@ -5,7 +5,7 @@ fn IsSkyStatus(status: u32) -> bool { return status == 1u || status == 2u || sta
 fn TraceExtendedMaxStep(spin: f32, charge: f32) -> f32 {
     let a = spin*CONST_M;
     let Q = charge*CONST_M;
-    return select(1145.0,450.0,0.25-a*a-Q*Q < 0.0);
+    return select(1145.0,450.0,0.25-a*a-MetricQ2(Q) < 0.0);
 }
 fn FinalizeExtended(input: TraceResult, sign: f32, offset: i32, naked: bool) -> ExtendedTraceResult {
     var ray = input;
@@ -30,7 +30,7 @@ fn TraceExtendedSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, cha
     boundary = max(boundary,settings.geometry.y+1.0);
     let a = spin*CONST_M;
     let Q = charge*CONST_M;
-    let discriminant = 0.25-a*a-Q*Q;
+    let discriminant = 0.25-a*a-MetricQ2(Q);
     let naked = discriminant < 0.0;
     let outer = 0.5+sqrt(max(0.0,discriminant));
     let inner = 0.5-sqrt(max(0.0,discriminant));
@@ -74,7 +74,7 @@ fn TraceExtendedSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, cha
     // Native static-limit test: only mode 0 is excluded from the ergoregion.
     if (mode == 0 && currentSign > 0.0) {
         let cosThetaSq = state.X.y*state.X.y/(cameraR*cameraR+1e-20);
-        let sl = 0.25-Q*Q-a*a*cosThetaSq;
+        let sl = 0.25-MetricQ2(Q)-a*a*cosThetaSq;
         if (sl >= 0.0 && cameraR < 0.5+sqrt(sl) && cameraR > 0.5-sqrt(sl)) {
             result.status = TRACE_OPAQUE; result.accumulated.a = 1.0; return FinalizeExtended(result,currentSign,universeOffset,naked);
         }
@@ -147,7 +147,7 @@ fn TraceExtendedSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, cha
         let rho = length(state.X.xz);
         let ringOffset = rho-abs(a);
         let distRing = sqrt(state.X.y*state.X.y+ringOffset*ringOffset);
-        let potential = Q*Q/(geo.r2+0.01);
+        let potential = select(Q*Q,0.0,IMAGINARY_CHARGE)/(geo.r2+0.01);
         let qDamping = 1.0/(1.0+potential);
         // At exact extremality inner=0.5: positive exterior limit is 1.
         var aDamping = 1.0;
@@ -197,7 +197,7 @@ fn TraceExtendedSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, cha
                 length(ingoingState.X.xz)*clamp(spin,-1.0,1.0),0.0,2.0);
             if (shellR < 1.6+pow(abs(spin),0.666666)) {
                 thetaInShell += stepLength/shellMeanR/(1.0+1000.0*drdl*drdl)*rotfact*
-                    clamp(11.0-10.0*(spin*spin+charge*charge),0.0,1.0);
+                    clamp(11.0-10.0*(spin*spin+MetricQ2(charge)),0.0,1.0);
             }
             if (currentSign > 0.0 && massSolar > 0.0 && (33+i32(extension.z)-universeOffset)%3 == 0) {
             result.accumulated = AccumulateRadiation(result.accumulated,state,previous,E,a,Q,

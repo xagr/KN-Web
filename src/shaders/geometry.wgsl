@@ -1,6 +1,12 @@
 // Port of BlackHole_common.glsl, sections 4–5.
 // Coordinates (x,y,z,t), signature (+++-), spin axis Y, distances in Rs.
 const CONST_M: f32 = 0.5;
+// 91305ca: signed Q² affects the metric, not the sign of a real electric charge.
+// Specialize at pipeline creation so an ordinary ray keeps its original arithmetic.
+override IMAGINARY_CHARGE: bool = false;
+fn MetricQ2(q: f32) -> f32 {
+    return select(q*q,-(q*q),IMAGINARY_CHARGE);
+}
 
 struct KerrGeometry {
     r: f32, r2: f32, a2: f32, f: f32,
@@ -34,8 +40,8 @@ fn ComputeGeometryScalars(X: vec3<f32>, a: f32, Q: f32, fade: f32, r_sign: f32, 
         let inv_r2 = inv_r * inv_r;
         geo.l_up = vec4<f32>(dirSign * X * inv_r, -1.0);
         geo.l_down = vec4<f32>(dirSign * X * inv_r, 1.0);
-        geo.num_f = 2.0 * CONST_M * geo.r - Q * Q;
-        geo.f = (2.0 * CONST_M * inv_r - Q * Q * inv_r2) * fade;
+        geo.num_f = 2.0 * CONST_M * geo.r - MetricQ2(Q);
+        geo.f = (2.0 * CONST_M * inv_r - MetricQ2(Q) * inv_r2) * fade;
         geo.inv_r2_a2 = inv_r2;
         geo.inv_den_f = inv_r2 * inv_r2;
         return geo;
@@ -50,7 +56,7 @@ fn ComputeGeometryScalars(X: vec3<f32>, a: f32, Q: f32, fade: f32, r_sign: f32, 
     let lz = (dirSign * geo.r * X.z + a * X.x) * geo.inv_r2_a2;
     geo.l_up = vec4<f32>(lx, ly, lz, -1.0);
     geo.l_down = vec4<f32>(lx, ly, lz, 1.0);
-    geo.num_f = 2.0 * CONST_M * r3 - Q * Q * geo.r2;
+    geo.num_f = 2.0 * CONST_M * r3 - MetricQ2(Q) * geo.r2;
     let den_f = geo.r2 * geo.r2 + geo.a2 * z2;
     geo.inv_den_f = 1.0 / max(1e-20, den_f);
     geo.f = geo.num_f * geo.inv_den_f * fade;
@@ -63,7 +69,7 @@ fn ComputeGeometryGradients(X: vec3<f32>, a: f32, Q: f32, fade: f32, inputGeo: K
     if (a == 0.0) {
         let inv_r2 = inv_r * inv_r;
         geo.grad_r = X * inv_r;
-        let df_dr = (-2.0 * CONST_M + 2.0 * Q * Q * inv_r) * inv_r2 * fade;
+        let df_dr = (-2.0 * CONST_M + 2.0 * MetricQ2(Q) * inv_r) * inv_r2 * fade;
         geo.grad_f = df_dr * geo.grad_r;
         return geo;
     }
@@ -71,9 +77,9 @@ fn ComputeGeometryGradients(X: vec3<f32>, a: f32, Q: f32, fade: f32, inputGeo: K
     geo.grad_r = vec3<f32>(X.x * geo.r2, X.y * (geo.r2 + geo.a2), X.z * geo.r2) * inv_denom_grad;
     let z2 = X.y * X.y;
     let term_M = -2.0 * CONST_M * geo.r2 * geo.r2 * geo.r;
-    let term_Q = 2.0 * Q * Q * geo.r2 * geo.r2;
+    let term_Q = 2.0 * MetricQ2(Q) * geo.r2 * geo.r2;
     let term_Ma = 6.0 * CONST_M * geo.a2 * geo.r * z2;
-    let term_Qa = -2.0 * Q * Q * geo.a2 * z2;
+    let term_Qa = -2.0 * MetricQ2(Q) * geo.a2 * z2;
     let df_dr_num_reduced = term_M + term_Q + term_Ma + term_Qa;
     let df_dr = (geo.r * df_dr_num_reduced) * (geo.inv_den_f * geo.inv_den_f);
     let df_dy = -(geo.num_f * 2.0 * geo.a2 * X.y) * (geo.inv_den_f * geo.inv_den_f);
@@ -100,7 +106,7 @@ fn GetObserverMomentum(RayDir: vec3<f32>, X: vec4<f32>, a: f32, Q: f32, fade: f3
     if (mode == 1) {
         let r = geo.r; let r2 = geo.r2; let a2 = geo.a2;
         let rho2 = r2+a2*X.y*X.y/(r2+1e-9);
-        let massCharge = 2.0*CONST_M*r-Q*Q;
+        let massCharge = 2.0*CONST_M*r-MetricQ2(Q);
         let xi = sqrt(max(0.0,massCharge*(r2+a2)));
         let denomPhi = rho2*(massCharge+xi);
         var uPhi = 0.0;

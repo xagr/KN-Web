@@ -28,11 +28,16 @@ export function scrollObserverThrust(thrust: number, notches: number): number {
   return Number.isFinite(value) && value>0 ? value : thrust;
 }
 
-export function observerMetric(X: readonly number[], a: number, Q: number, fade=1, sign=1, outgoing=false) {
+function chargeSquare(Q:number, magnetic:number, imaginary:boolean):number {
+  return (imaginary ? -1 : 1)*(Q*Q+magnetic*magnetic);
+}
+
+export function observerMetric(X: readonly number[], a: number, Q: number, fade=1, sign=1, outgoing=false, imaginary=false, magnetic=0) {
+  const Q2=chargeSquare(Q,magnetic,imaginary);
   const [x,y,z]=X,a2=a*a,u=x*x+y*y+z*z-a2,S=Math.sqrt(u*u+4*a2*y*y);
   const r2=u>=0 ? .5*(u+S) : 2*a2*y*y/Math.max(1e-20,S-u);
   const r=sign*Math.sqrt(Math.max(r2,0));
-  const f=Math.abs(r)>1e-6 ? (r*r*r-Q*Q*r*r)/Math.max(1e-20,r*r*r*r+a2*y*y)*fade : 0;
+  const f=Math.abs(r)>1e-6 ? (r*r*r-Q2*r*r)/Math.max(1e-20,r*r*r*r+a2*y*y)*fade : 0;
   const dir=outgoing?-1:1,inv=1/Math.max(1e-20,r2+a2);
   const lower=[(dir*r*x-a*z)*inv,dir*y/r,(dir*r*z+a*x)*inv,1],upper=[...lower.slice(0,3),-1];
   const down=zeros(),up=zeros();
@@ -40,19 +45,20 @@ export function observerMetric(X: readonly number[], a: number, Q: number, fade=
     const eta=i===j?(i===3?-1:1):0;
     down[i][j]=eta+f*lower[i]*lower[j];up[i][j]=eta-f*upper[i]*upper[j];
   }
-  return {down,up,r};
+  return {down,up,r,lower,upper,sigma:S};
 }
 
-export function observerConnection(X: readonly number[], a: number, Q: number, fade=1, sign=1, outgoing=false) {
-  const [x,y,z]=X,a2=a*a,Q2=Q*Q,u=x*x+y*y+z*z-a2,S=Math.max(1e-20,Math.sqrt(u*u+4*a2*y*y));
+export function observerConnection(X: readonly number[], a: number, Q: number, fade=1, sign=1, outgoing=false, imaginary=false, magnetic=0) {
+  const Q2=chargeSquare(Q,magnetic,imaginary);
+  const [x,y,z]=X,a2=a*a,u=x*x+y*y+z*z-a2,S=Math.max(1e-20,Math.sqrt(u*u+4*a2*y*y));
   const r2=u>=0?.5*(u+S):2*a2*y*y/Math.max(1e-20,S-u),r=sign*Math.sqrt(Math.max(r2,0));
   const Y=Math.abs(r)>1e-10?y/r:Math.abs(a)>1e-20?(y>=0?1:-1)*sign*Math.sqrt(Math.max(0,r2-u))/Math.abs(a):0;
   const dr=[r*x/S,Y*(r2+a2)/S,r*z/S,0],N=r*r*r-Q2*r2,D=r2*r2+a2*y*y,di=1/Math.max(1e-20,D),f=N*di*fade;
-  const df=[0,0,0,0],dP=[0,0,0,0],P=-Q*r*r*r*di*fade;
+  const df=[0,0,0,0],dP=[0,0,0,0],electric=magnetic===0 ? Q : 1,P=-electric*r*r*r*di*fade;
   for(let k=0;k<3;k++) {
     const dN=(3*r2-2*Q2*r)*dr[k],dD=4*r*r2*dr[k]+(k===1?2*a2*y:0);
     df[k]=(dN*D-N*dD)*di*di*fade;
-    dP[k]=(-Q*3*r*r*dr[k]*D-(-Q*r*r*r)*dD)*di*di*fade;
+    dP[k]=(-electric*3*r*r*dr[k]*D-(-electric*r*r*r)*dD)*di*di*fade;
   }
   const dir=outgoing?-1:1,inv=1/Math.max(1e-20,r2+a2);
   const l=[(dir*r*x-a*z)*inv,dir*Y,(dir*r*z+a*x)*inv,1],lu=[...l.slice(0,3),-1],dl=zeros();
@@ -70,6 +76,14 @@ export function observerConnection(X: readonly number[], a: number, Q: number, f
   }
   for(let k=0;k<4;k++) for(let i=0;i<4;i++) for(let j=0;j<4;j++)
     for(let rho=0;rho<4;rho++) gamma[k][i][j]+=.5*up[k][rho]*(dg[i][rho][j]+dg[j][rho][i]-dg[rho][i][j]);
+  if (magnetic!==0) {
+    // Hodge dual in (x,y,z,t), det(g) = -1 in Cartesian Kerr-Schild.
+    const raised=up.map(row=>up.map(col=>dot(row,changeIndex(col,F))));
+    for(const [i,j,k,l] of [[0,1,2,3],[0,2,3,1],[0,3,1,2],[1,2,0,3],[1,3,2,0],[2,3,0,1]]) {
+      F[i][j]=Q*F[i][j]+magnetic*raised[k][l];
+      F[j][i]=-F[i][j];
+    }
+  }
   return {gamma,F,up};
 }
 
@@ -81,8 +95,8 @@ function intermediateSign(start: readonly number[],current: readonly number[],si
   return sign;
 }
 
-function transform(X: readonly number[],P: readonly number[],a: number,Q: number,sign: number,outgoing: boolean) {
-  const [x,y,z,t]=X,[px,py,pz,pt]=P,a2=a*a,Q2=Q*Q,u=x*x+y*y+z*z-a2,v=4*a2*y*y;
+function transform(X: readonly number[],P: readonly number[],a: number,Q2: number,sign: number,outgoing: boolean) {
+  const [x,y,z,t]=X,[px,py,pz,pt]=P,a2=a*a,u=x*x+y*y+z*z-a2,v=4*a2*y*y;
   const r2=u>=0?.5*(u+Math.sqrt(u*u+v)):.5*v/Math.max(1e-20,Math.sqrt(u*u+v)-u),r=sign*Math.sqrt(Math.max(r2,0));
   const delta=r*r-r+a2+Q2,sd=(delta>=0?1:-1)*Math.max(Math.abs(delta),1e-16),D=Math.max(r**4+a2*y*y,1e-12);
   const grad=[r*r*r*x/D,r*(r*r+a2)*y/D,r*r*r*z/D],disc=.25-a2-Q2;
@@ -103,13 +117,36 @@ export class ObserverTrajectory {
   properTime=0;
   acceleration: Vec3=[0,0,0];
   charge=0;
+  private imaginary=false;
+  private magnetic=0;
+  private electric=0;
   stopped=false;
   extensionEnabled=false;
 
-  initialize(position: Vec3,velocity: Vec3,a: number,Q: number,sign: 1 | -1=1): void {
+  // npgs RebindKerrCharge. The same rank-one map carries all four axes
+  // between the two KS metrics without moving the observer, even while paused.
+  setCharges(a:number,Q:number,magnetic:number,imaginary:boolean): void {
+    if (this.electric===Q && this.magnetic===magnetic && this.imaginary===imaginary) return;
+    const delta=chargeSquare(Q,magnetic,imaginary)-chargeSquare(this.electric,this.magnetic,this.imaginary);
+    if (delta!==0) {
+      const {lower,upper,sigma}=observerMetric(this.state,a,Q,1,this.sign,this.outgoing,imaginary,magnetic);
+      for (let off=4;off<20;off+=4) {
+        const factor=.5*delta/sigma*dot(lower,this.state.slice(off,off+4));
+        for (let i=0;i<4;i++) this.state[off+i]+=factor*upper[i];
+      }
+    }
+    this.electric=Q;
+    this.magnetic=magnetic;
+    this.imaginary=imaginary;
+  }
+
+  initialize(position: Vec3,velocity: Vec3,a: number,Q: number,sign: 1 | -1=1,magnetic=0,imaginary=false): void {
+    this.electric=Q;
+    this.magnetic=magnetic;
+    this.imaginary=imaginary;
     this.outgoing=false;this.sign=sign;this.properTime=0;this.stopped=false;
     const pos=position.map(Math.fround),vel=velocity.map(Math.fround);
-    const Y=this.state=[...pos,0,...Array(16).fill(0)],g=observerMetric(Y,a,Q,1,this.sign).down;
+    const Y=this.state=[...pos,0,...Array(16).fill(0)],g=observerMetric(Y,a,Q,1,this.sign,false,this.imaginary,this.magnetic).down;
     const product=(a: number[],b: number[])=>{
       let sum=0;for(let i=0;i<4;i++)for(let j=0;j<4;j++)sum+=g[i][j]*a[i]*b[j];return sum;
     };
@@ -142,7 +179,7 @@ export class ObserverTrajectory {
   }
 
   orthonormalize(a:number,Q:number): void {
-    const Y=this.state,g=observerMetric(Y,a,Q,1,this.sign,this.outgoing).down;
+    const Y=this.state,g=observerMetric(Y,a,Q,1,this.sign,this.outgoing,this.imaginary,this.magnetic).down;
     const product=(o1:number,o2:number)=>{
       let sum=0;for(let i=0;i<4;i++)for(let j=0;j<4;j++)sum+=g[i][j]*Y[o1+i]*Y[o2+j];return sum;
     };
@@ -160,7 +197,7 @@ export class ObserverTrajectory {
   boost(rapidity:number,direction:BoostDirection,basis:CameraBasis,a:number,Q:number): boolean {
     const y=Math.fround(rapidity);
     if(!Number.isFinite(y))return false;
-    const old=this.state.slice(),U=old.slice(4,8),g=observerMetric(old,a,Q,1,this.sign,this.outgoing).down;
+    const old=this.state.slice(),U=old.slice(4,8),g=observerMetric(old,a,Q,1,this.sign,this.outgoing,this.imaginary,this.magnetic).down;
     const product=(A:number[],B:number[])=>{
       let sum=0;for(let i=0;i<4;i++)for(let j=0;j<4;j++)sum+=g[i][j]*A[i]*B[j];return sum;
     };
@@ -186,20 +223,20 @@ export class ObserverTrajectory {
   }
 
   switchCoordinates(a:number,Q:number): void {
-    const Y=this.state,g=observerMetric(Y,a,Q,1,this.sign,this.outgoing),next=Y.slice();
+    const Y=this.state,g=observerMetric(Y,a,Q,1,this.sign,this.outgoing,this.imaginary,this.magnetic),next=Y.slice();
     for(let k=0;k<4;k++) {
-      const off=4+4*k,cov=changeIndex(Y.slice(off,off+4),g.down),converted=transform(Y,cov,a,Q,this.sign,this.outgoing);
+      const off=4+4*k,cov=changeIndex(Y.slice(off,off+4),g.down),converted=transform(Y,cov,a,chargeSquare(Q,this.magnetic,this.imaginary),this.sign,this.outgoing);
       if(k===0)next.splice(0,4,...converted.X);
       next.splice(off,4,...converted.P);
     }
-    const inverse=observerMetric(next,a,Q,1,this.sign,!this.outgoing).up;
+    const inverse=observerMetric(next,a,Q,1,this.sign,!this.outgoing,this.imaginary,this.magnetic).up;
     for(let k=0;k<4;k++){const off=4+4*k;next.splice(off,4,...changeIndex(next.slice(off,off+4),inverse));}
     if(Y.slice(4,8).reduce((s,v)=>s+Math.abs(v),0)>2*next.slice(4,8).reduce((s,v)=>s+Math.abs(v),0)) {this.state=next;this.outgoing=!this.outgoing;}
   }
 
   derivative(Y:number[],a:number,Q:number,sign=this.sign): number[] {
-    const {gamma,F,up}=observerConnection(Y,a,Q,1,sign,this.outgoing),d=Array(20).fill(0),U=Y.slice(4,8);
-    const lorentzDown=changeIndex(U,F).map(x=>x*this.charge),lorentzUp=changeIndex(lorentzDown,up);
+    const {gamma,F,up}=observerConnection(Y,a,Q,1,sign,this.outgoing,this.imaginary,this.magnetic),d=Array(20).fill(0),U=Y.slice(4,8);
+    const lorentzDown=changeIndex(U,F).map(x=>x*(this.imaginary ? -this.charge : this.charge)),lorentzUp=changeIndex(lorentzDown,up);
     for(let i=0;i<4;i++)d[i]=U[i];
     for(let k=0;k<4;k++) {
       const off=4+4*k,V=Y.slice(off,off+4);
@@ -234,7 +271,7 @@ export class ObserverTrajectory {
       this.step(step*dir,a,Q);
       // Retain the positive-sheet rollback with extension disabled; allow the
       // native signed RK stages and final sheet crossing when enabled.
-      if((!this.extensionEnabled && this.sign<0) || !this.state.every(Number.isFinite) || Math.abs(observerMetric(this.state,a,Q,1,this.sign,this.outgoing).r)<1e-6) {
+      if((!this.extensionEnabled && this.sign<0) || !this.state.every(Number.isFinite) || Math.abs(observerMetric(this.state,a,Q,1,this.sign,this.outgoing,this.imaginary,this.magnetic).r)<1e-6) {
         this.state=old;this.outgoing=oldChart;this.sign=oldSign;this.stopped=true;break;
       }
       this.properTime+=step*dir;remaining-=step;

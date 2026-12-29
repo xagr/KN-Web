@@ -31,9 +31,9 @@ fn GetZamoOmega(r: f32, a: f32, Q: f32, y: f32) -> f32 {
     var y2: f32 = y * y;
     var cos2: f32 = min(1.0, y2 / (r2 + 1e-9));
     var sin2: f32 = 1.0 - cos2;
-    var Delta: f32 = r2 - r + a2 + Q * Q;
+    var Delta: f32 = r2 - r + a2 + MetricQ2(Q);
     var A_metric: f32 = (r2 + a2) * (r2 + a2) - Delta * a2 * sin2;
-    return a * (r - Q * Q) / max(1e-9, A_metric);
+    return a * (r - MetricQ2(Q)) / max(1e-9, A_metric);
 }
 
 fn IntersectKerrEllipsoid(O: vec3<f32>, D: vec3<f32>, r: f32, a: f32) -> vec2<f32> {
@@ -107,7 +107,7 @@ fn GridColorSimpleExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: 
     }
     var CheckPositive: bool = (StartStepSign > 0.0) || (EndStepSign > 0.0);
     var CheckNegative: bool = (StartStepSign < 0.0) || (EndStepSign < 0.0);
-    var HorizonDiscrim: f32 = 0.25 - PhysicalSpinA * PhysicalSpinA - PhysicalQ * PhysicalQ;
+    var HorizonDiscrim: f32 = 0.25 - PhysicalSpinA * PhysicalSpinA - MetricQ2(PhysicalQ);
     var RH_Outer: f32 = 0.5 + sqrt(max(0.0, HorizonDiscrim));
     var RH_Inner: f32 = 0.5 - sqrt(max(0.0, HorizonDiscrim));
     var HasHorizon: bool = HorizonDiscrim >= 0.0;
@@ -297,7 +297,7 @@ fn GridColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
     }
     var CheckPositive: bool = (StartStepSign > 0.0) || (EndStepSign > 0.0);
     var CheckNegative: bool = (StartStepSign < 0.0) || (EndStepSign < 0.0);
-    var HorizonDiscrim: f32 = 0.25 - PhysicalSpinA * PhysicalSpinA - PhysicalQ * PhysicalQ;
+    var HorizonDiscrim: f32 = 0.25 - PhysicalSpinA * PhysicalSpinA - MetricQ2(PhysicalQ);
     var RH_Outer: f32 = 0.5 + sqrt(max(0.0, HorizonDiscrim));
     var RH_Inner: f32 = 0.5 - sqrt(max(0.0, HorizonDiscrim));
     if (CheckPositive) {

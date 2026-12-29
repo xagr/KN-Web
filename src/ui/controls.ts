@@ -1,7 +1,9 @@
+import { bindSystems } from './systems.ts';
 import { PARAMETER_LIMITS, applyEmissionPreset, setParameter, type NumericParameter, type Parameters } from '../physics/parameters.ts';
 
-export function bindControls(parameters: Parameters, actions: { boost?: (direction: 'look' | 'velocity') => boolean } = {}): { sync: () => void; dispose: () => void } {
+export function bindControls(parameters: Parameters, actions: { reset?: () => void; boost?: (direction: 'look' | 'velocity') => boolean } = {}): { sync: () => void; dispose: () => void } {
   const controller = new AbortController();
+  const syncSystem = bindSystems(parameters,controller.signal,actions.reset);
   const diagnostic = document.querySelector<HTMLSelectElement>('#native-debug')!;
   diagnostic.value = String(parameters.nativeDebug);
   diagnostic.addEventListener('change', () => {
@@ -20,7 +22,7 @@ export function bindControls(parameters: Parameters, actions: { boost?: (directi
   }, { signal: controller.signal });
   const observer = document.querySelector<HTMLSelectElement>('#observer-mode')!;
   const syncObserver = (): void => {
-    observer.value = String(parameters.observerMode);
+    observer.value = parameters.scene === 'single' ? String(parameters.observerMode) : '0';
     for (const button of document.querySelectorAll<HTMLButtonElement>('[data-boost]')) button.disabled = parameters.observerMode !== -1;
   };
   syncObserver();
@@ -70,7 +72,7 @@ export function bindControls(parameters: Parameters, actions: { boost?: (directi
     }
   };
   syncSizeControls();
-  for (const key of ['maximalExtension', 'specializeExtension', 'specializeDiagnostics', 'specializeRadiation', 'denseStarEnabled', 'diskEnabled', 'jetEnabled', 'manualVelocity', 'fitWindow', 'prepass', 'frequencyShift', 'postProcessing', 'taa', 'bloom'] as const) {
+  for (const key of ['imaginaryCharge', 'maximalExtension', 'specializeExtension', 'specializeDiagnostics', 'specializeRadiation', 'denseStarEnabled', 'diskEnabled', 'jetEnabled', 'manualVelocity', 'fitWindow', 'prepass', 'frequencyShift', 'postProcessing', 'taa', 'bloom'] as const) {
     const input = document.querySelector<HTMLInputElement>(`[data-toggle="${key}"]`)!;
     input.checked = parameters[key];
     input.addEventListener('change', () => {
@@ -97,12 +99,15 @@ export function bindControls(parameters: Parameters, actions: { boost?: (directi
   };
   const syncPreset = (): void => {
     presets.value = Object.entries(combinations).find(([, [spin, charge]]) =>
-      parameters.spin === spin && parameters.charge === charge)?.[0] ?? 'custom';
+      !parameters.imaginaryCharge && parameters.magneticCharge === 0 && parameters.spin === spin && parameters.charge === charge)?.[0] ?? 'custom';
   };
   presets.addEventListener('change', () => {
     const combination = combinations[presets.value];
     if (!combination) return;
     [parameters.spin, parameters.charge] = combination;
+    parameters.magneticCharge = 0;
+    parameters.imaginaryCharge = false;
+    document.querySelector<HTMLInputElement>('#imaginary-charge')!.checked = false;
     for (const { input, key } of controls) input.value = String(parameters[key]);
   }, { signal: controller.signal });
   syncPreset();
@@ -114,6 +119,8 @@ export function bindControls(parameters: Parameters, actions: { boost?: (directi
   }, { signal: controller.signal });
   return {
     sync: () => {
+      syncSystem();
+      document.querySelector<HTMLInputElement>('#imaginary-charge')!.checked = parameters.imaginaryCharge;
       document.querySelector<HTMLInputElement>('[data-toggle="maximalExtension"]')!.checked = parameters.maximalExtension;
       syncPreset();
       syncObserver();

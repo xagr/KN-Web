@@ -1,8 +1,14 @@
+import { DEFAULT_HOLES, type Hole, type SceneKind } from './multiple.ts';
 import { radiusLightYears } from '../renderer/temporal.ts';
 
 export type DebugView = 0 | 1 | 2 | 3 | 4 | 5;
 
 export interface Parameters {
+  scene: SceneKind;
+  holes: readonly Hole[];
+  holeCount: number;
+  binaryTime: number;
+  binarySpeed: number;
   maximalExtension: boolean;
   specializeExtension: boolean;
   specializeRadiation: boolean;
@@ -61,6 +67,8 @@ export interface Parameters {
   massSolar: number;
   spin: number;
   charge: number;
+  magneticCharge: number;
+  imaginaryCharge: boolean;
   fovDegrees: number;
   quality: number;
   fitWindow: boolean;
@@ -73,6 +81,7 @@ export interface Parameters {
 // Match NPGS: mass in solar masses, spin a* and charge Q* dimensionless.
 // GPU positions are in Rs (CONST_M = 0.5); camera motion preserves native world ly.
 export const DEFAULT_PARAMETERS: Readonly<Parameters> = Object.freeze({
+  scene: 'single', holes: DEFAULT_HOLES, holeCount: 3, binaryTime: 0, binarySpeed: 8,
   // Native Application.cpp startup configuration: inner > outer and rate below
   // the jet visibility threshold. Preserve these values and the existing sky.
   maximalExtension: false, specializeExtension: true, specializeDiagnostics: true, specializeRadiation: true, universeSign: 1, universeIndex: 0,
@@ -95,7 +104,7 @@ export const DEFAULT_PARAMETERS: Readonly<Parameters> = Object.freeze({
   background: 'sky',
   massSolar: 14_900_000,
   spin: 0.998,
-  charge: 0,
+  charge: 0, magneticCharge: 0, imaginaryCharge: false,
   fovDegrees: 80,
   quality: 1,
   fitWindow: true, renderWidth: 1280, renderHeight: 960, prepass: true,
@@ -128,12 +137,18 @@ export const PARAMETER_LIMITS = {
   bloomStrength: [0, 0.5],
   massSolar: [-Infinity, Infinity],
   spin: [-Infinity, Infinity],
-  charge: [-Infinity, Infinity],
+  charge: [-Infinity, Infinity], magneticCharge: [-Infinity, Infinity],
   fovDegrees: [0, 180],
   quality: [0, Infinity],
   renderWidth: [1, Number.MAX_SAFE_INTEGER],
   renderHeight: [1, Number.MAX_SAFE_INTEGER],
 } as const;
+
+// Keep the original signed electric field for real charges. Light only sees
+// the magnitude and the metric sign, whereas the Lorentz force needs both fields.
+export function metricCharge(p: Pick<Parameters, 'charge' | 'magneticCharge'>): number {
+  return p.magneticCharge ? Math.hypot(p.charge,p.magneticCharge) : p.charge;
+}
 
 export type NumericParameter = keyof typeof PARAMETER_LIMITS;
 

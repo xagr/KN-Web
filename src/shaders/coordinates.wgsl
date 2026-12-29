@@ -4,7 +4,7 @@ fn transformKerrSchild_YSpin(S: State, r_sign: f32, M: f32, a: f32, Q: f32, out_
     let eps = 1e-16;
     let x = S.X.x; let y = S.X.y; let z = S.X.z; let t = S.X.w;
     let px = S.P.x; let py = S.P.y; let pz = S.P.z; let pt = S.P.w;
-    let a2 = a * a; let M2 = M * M; let Q2 = Q * Q;
+    let a2 = a * a; let M2 = M * M; let Q2 = MetricQ2(Q);
     let R2 = x*x + y*y + z*z;
     let u = R2 - a2;
     let v = 4.0 * a2 * y * y;

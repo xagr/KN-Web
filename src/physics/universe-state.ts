@@ -1,5 +1,5 @@
 import type { Vec3 } from '../camera/camera.ts';
-import type { Parameters } from './parameters.ts';
+import { metricCharge, type Parameters } from './parameters.ts';
 import { radiusLightYears } from '../renderer/temporal.ts';
 
 // Application.cpp: after trajectory writeback, roaming disk crossing and the
@@ -12,10 +12,10 @@ export class UniverseState {
   update(position: readonly number[], parameters: Parameters, transportedSign?: number): void {
     const p=parameters,f=Math.fround,rs=radiusLightYears(p.massSolar);
     if (!p.maximalExtension) { this.reset();return; }
-    const config=`${p.maximalExtension},${p.universeSign},${p.universeIndex}`;
+    const config=`${p.maximalExtension},${p.universeSign},${p.universeIndex},${p.imaginaryCharge},${p.charge},${p.magneticCharge}`;
     if(this.configuration && this.configuration!==config)this.reset();
     const current=position.slice(0,3).map(x=>f(x*rs)) as Vec3;
-    const M=f(.5*rs),a=f(f(p.spin)*M),Q=f(f(p.charge)*M),a2=f(a*a),Q2=f(Q*Q);
+    const M=f(.5*rs),a=f(f(p.spin)*M),Q=f(f(metricCharge(p))*M),a2=f(a*a),Q2=p.imaginaryCharge ? -f(Q*Q) : f(Q*Q);
     if (transportedSign===1 || transportedSign===-1) p.universeSign=transportedSign;
     else if(this.previous && f(this.previous[1]*current[1])<=0) {
       const denom=f(this.previous[1]-current[1]);
@@ -33,6 +33,6 @@ export class UniverseState {
       if(this.previousR>inner && r<=inner && p.universeSign===1)p.universeIndex=((p.universeIndex+1)%3) as 0|1|2;
     }
     this.previous=current;this.previousR=r;
-    this.configuration=`${p.maximalExtension},${p.universeSign},${p.universeIndex}`;
+    this.configuration=`${p.maximalExtension},${p.universeSign},${p.universeIndex},${p.imaginaryCharge},${p.charge},${p.magneticCharge}`;
   }
 }
