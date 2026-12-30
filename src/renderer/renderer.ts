@@ -1,4 +1,4 @@
-import { OptionalScene, optionalKey } from './optional-scenes.ts';
+import { OptionalScene, optionalKey, horizonCompanion } from './optional-scenes.ts';
 import singleScreen from '../shaders/single-screen.wgsl?raw';
 import prepassShader from '../shaders/prepass.wgsl?raw';
 import { radiationMask } from './radiation-variants.ts';
@@ -87,6 +87,8 @@ export class Renderer {
   private lastHoles?: Parameters['holes'];
   private lastCount = 0;
   private lastBinaryTime = 0;
+  private lastExtension?: boolean;
+  private lastGrid?: Parameters['spatialGrid'];
   private sceneLoading?: Promise<void>;
   private input?: CameraInput;
   private verifying = false;
@@ -312,6 +314,13 @@ export class Renderer {
       });
       return;
     }
+    // Grid style and Whitehole can change without changing the pipeline.
+    if (this.lastGrid !== p.spatialGrid || this.lastExtension !== p.maximalExtension) {
+      this.lastExtension = p.maximalExtension;
+      this.lastGrid = p.spatialGrid;
+      this.temporal.reset();
+      this.fps.reset(time);
+    }
     if (this.activeKey !== key) {
       if (p.scene !== 'single' && this.trajectory) {
         this.suspendedTrajectory = this.trajectory;
@@ -351,11 +360,19 @@ export class Renderer {
 
   private async loadScene(key: string): Promise<void> {
     this.callbacks.onLoading('正在准备场景并编译透镜管线…');
-    const scene = await OptionalScene.create(key,this.device!,this.uniforms!,this.prepassUniforms!,
-      this.background!.layout,this.scene!,sceneSource,this.loading.signal,import.meta.env.BASE_URL);
-    if (this.disposed) { scene.dispose(); return; }
-    this.optional.set(key,scene);
-    this.callbacks.onLoading('WebGPU 运行中');
+    const prepare = async (name: string) => {
+      if (!name || this.optional.has(name)) return;
+      const scene = await OptionalScene.create(name,this.device!,this.uniforms!,this.prepassUniforms!,
+        this.background!.layout,this.scene!,sceneSource,this.loading.signal,import.meta.env.BASE_URL);
+      if (this.disposed) { scene.dispose(); return; }
+      this.optional.set(name,scene);
+    };
+    const companion = horizonCompanion(this.parameters,key);
+    await Promise.all([prepare(key),prepare(companion).catch(error => {
+      // Keep the current pipeline usable. A later crossing can retry the other one.
+      if (!this.disposed) console.warn('视界另一侧的管线预编译失败',error);
+    })]);
+    if (!this.disposed) this.callbacks.onLoading('WebGPU 运行中');
   }
 
   private async loadExtensionBackground(): Promise<void> {

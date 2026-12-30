@@ -1,8 +1,22 @@
 // NPGS SingleSeparated.glsl, positive-r exterior. Shared by the sky and grid passes.
 // Divide the covector by E for the integration; keep the physical frequency
 // for EncodeTrace. Mino time runs backwards from the ingoing KS camera.
+// Bound work per numerical arc, including the residual polar arc. A failed
+// solve is invalid, never truncated to a plausible-looking sky direction.
+const MAX_ANGULAR_STEPS = 16384;
+const MAX_RADIAL_PANELS = 2048;
+
+fn SeparatedFinite(v: vec4f) -> bool {
+    return all((bitcast<vec4u>(v) & vec4u(0x7f800000u)) != vec4u(0x7f800000u));
+}
+
+fn InvalidSeparatedRay() -> TraceResult {
+    return TraceResult(vec3f(0),TRACE_INVALID,0u,0.0,vec4f(0),1.0);
+}
+
 struct SeparatedOrbit {
     a: f32, q2: f32, L: f32, K: f32, B: f32,
+    physical: TransportOrbit,
     root: f32, derivative: f32, critical: f32, minimum: f32,
 };
 
@@ -21,19 +35,34 @@ fn RadialFade(r: f32) -> vec2f {
     return vec2f(v2*v*tail,slope);
 }
 
-// (R,R'). Write Delta around 1/2 to retain the double horizon at extremality.
+// Solve barriers with the unscaled constants returned by Pair arithmetic.
+// Normalize R only after its sign is fixed, as the exterior integrals use E=1.
 fn RadialPotential(r: f32, o: SeparatedOrbit) -> vec2f {
-    let f = RadialFade(r);
-    let p = fma(r-0.5,r+0.5,fma(o.a,o.a-o.L,0.25));
-    let delta = (r-0.5)*(r-0.5) + (o.a*o.a+o.q2-0.25) + (r-o.q2)*(1.0-f.x);
-    return vec2f(fma(-delta,o.K,p*p),fma(4.0*r,p,-o.K*(2.0*r-f.x-(r-o.q2)*f.y)));
+    let orbit = o.physical;
+    let e2 = orbit.e*orbit.e;
+    // The exterior Newton estimate can overshoot the fade sphere for E≈0.
+    // Outside it the mass is zero. Never extrapolate the fade polynomial.
+    if (r>TRACE_BOUNDARY) { return FarRadialPotential(r,orbit)/e2; }
+    if (r>100.0) { return vec2f(FarBoundPotential(r,orbit),FarRadialPotential(r,orbit).y)/e2; }
+    return vec2f(NearRayPotential(r,orbit),fma(4.0*e2*r*r+2.0*orbit.b,r,orbit.k))/e2;
 }
 
 // Only the outer allowed interval can reach the sky. The last stationary
 // point of the near quartic lies above its inflection point. Beyond 100 Rs
 // the derivative of the faded mass also enters the turning point solve.
-fn OuterOrbit(inputOrbit: SeparatedOrbit, horizon: f32, cameraR: f32, v: f32) -> SeparatedOrbit {
+fn OuterOrbit(inputOrbit: SeparatedOrbit, horizon: f32, cameraR: f32) -> SeparatedOrbit {
     var o = inputOrbit;
+    let far = ExtendFarBounds(cameraR,o.physical,vec2f(0,TRACE_BOUNDARY));
+    if (far.y<TRACE_BOUNDARY) {
+        // The camera lies inside a closed interval, with no path to the sky.
+        o.critical = far.y;
+        return o;
+    }
+    if (far.x>0.0) {
+        o.root = far.x;
+        o.derivative = RadialPotential(o.root,o).y;
+        return o;
+    }
     let inflection = sqrt(max(0.0,-o.B/6.0));
     if (inflection <= horizon && RadialPotential(horizon,o).y >= 0.0) { return o; }
     if (o.K >= 8.0*inflection*inflection*inflection) { return o; }
@@ -45,13 +74,10 @@ fn OuterOrbit(inputOrbit: SeparatedOrbit, horizon: f32, cameraR: f32, v: f32) ->
     }
     if (c <= horizon) { return o; }
     o.critical = c;
+    // A minimum beyond the sphere is unreachable if the boundary itself
+    // is forbidden. The outer root need not be constructed in this case.
+    if (c>=TRACE_BOUNDARY && FarBoundPotential(TRACE_BOUNDARY,o.physical)<=0.0) { return o; }
     o.minimum = RadialPotential(c,o).x;
-    if (c < 100.0 && cameraR < 100.0 && abs(cameraR-c) < 0.01*c) {
-        // At the photon sphere two quartic terms cancel to camera precision.
-        // Recover R(c) from R(cameraR)=v² and R'(c)=0 instead.
-        let d = cameraR-c;
-        o.minimum = v*v - d*d*(6.0*c*c+o.B+d*(4.0*c+d));
-    }
     if (o.minimum >= 0.0) { return o; }
     // ExtremalFactorRoots: Delta=(r-1/2)² splits the quartic into two
     // quadratics. Keep the outer root's offset for its small derivative.
@@ -102,7 +128,7 @@ fn RadialRates(r: f32, mass: f32, velocity: f32, o: SeparatedOrbit) -> vec3f {
     }
     // Mino parameter, dragging and KS time (polar time is accumulated separately).
     // The sky-only path uses just xy, allowing all time work to fold away.
-    return vec3f(1.0,o.a*(mass*f-o.a*o.L)/rr,rr*f+o.a*(o.L-o.a)-velocity);
+    return vec3f(1.0,o.a*(mass*f-o.a*o.L)/rr,rr*f+o.a*(o.L-o.a));
 }
 
 fn RootQuotient(x: f32, o: SeparatedOrbit) -> f32 {
@@ -164,10 +190,7 @@ fn NearSegment(ra: f32, rb: f32, entryDistance: f32, o: SeparatedOrbit, quality:
                     jacobian = width*cosh(z);
                 }
                 r = scale*tan(t);
-                let d = r-o.critical;
-                if (o.critical > 0.0) {
-                    speed = sqrt(o.minimum+d*d*(6.0*o.critical*o.critical+o.B+d*(4.0*o.critical+d)));
-                } else { speed = sqrt(RadialPotential(r,o).x); }
+                speed = sqrt(NearRayPotential(r,o.physical))/o.physical.e;
                 weight = jacobian*(scale+r*r/scale)/speed;
             }
             let rate = RadialRates(r,r-o.q2,direction*speed,o);
@@ -177,7 +200,8 @@ fn NearSegment(ra: f32, rb: f32, entryDistance: f32, o: SeparatedOrbit, quality:
             sum = next;
         }
     }
-    return -0.5*abs(h)*sum;
+    // Integrate the exact -dr part of KS time analytically (RadiusReadPoint).
+    return -0.5*abs(h)*sum-vec3f(0,0,rb-ra);
 }
 
 // Evaluate the mass divided difference by its derivative at tiny distances.
@@ -220,14 +244,15 @@ fn FarSegment(ra: f32, rb: f32, entryV: f32, o: SeparatedOrbit, quality: f32) ->
                 weight = sqrt(8.0*o.root/(den*den*den*g));
             } else {
                 r = 1.0/t;
-                speed = sqrt(RadialPotential(r,o).x);
+                speed = sqrt(FarRadialPotential(r,o.physical).x)/o.physical.e;
                 weight = r*r/speed;
             }
             let rate = RadialRates(r,(r-o.q2)*RadialFade(r).x,direction*speed,o);
             sum += GAUSS_WEIGHTS[j]*weight*rate;
         }
     }
-    return -0.5*abs(h)*sum;
+    // Integrate the exact -dr part of KS time analytically (RadiusReadPoint).
+    return -0.5*abs(h)*sum-vec3f(0,0,rb-ra);
 }
 
 fn AngularAcceleration(n: vec3f, a2: f32, norm: f32) -> vec3f {
@@ -239,7 +264,17 @@ fn AngularAcceleration(n: vec3f, a2: f32, norm: f32) -> vec3f {
 struct AngularArc {
     n: vec3f, w: vec3f, polar: f32,
 };
+
+// NPGS allocates 32 RKN steps per radian at quality 1. Guard the
+// floating-point estimate before conversion, including NaN and infinity.
+fn AngularSteps(gamma: f32, speed: f32, quality: f32) -> i32 {
+    let requested = 32.0*abs(gamma)*speed*quality;
+    if (!(requested <= f32(MAX_ANGULAR_STEPS))) { return 0; }
+    return max(40,i32(ceil(requested)));
+}
+
 fn AdvanceAngular(n0: vec3f, w0: vec3f, gamma: f32, a: f32, quality: f32) -> AngularArc {
+    if (!SeparatedFinite(vec4f(w0,gamma))) { return AngularArc(); }
     var polar = 0.0;
     var n = n0;
     var w = w0;
@@ -253,7 +288,8 @@ fn AdvanceAngular(n0: vec3f, w0: vec3f, gamma: f32, a: f32, quality: f32) -> Ang
         }
     } else {
         let norm = dot(w,w)-a2*n.y*n.y;
-        let count = max(40,i32(ceil(32.0*abs(gamma)*sqrt(dot(w,w)+a2)*quality)));
+        let count = AngularSteps(gamma,sqrt(dot(w,w)+a2),quality);
+        if (count==0) { return AngularArc(); }
         let h = gamma/f32(count);
         for (var i=0; i<count; i++) {
             let k1 = AngularAcceleration(n,a2,norm);
@@ -266,11 +302,13 @@ fn AdvanceAngular(n0: vec3f, w0: vec3f, gamma: f32, a: f32, quality: f32) -> Ang
             w += (h/6.0)*(k1+4.0*k2+k3);
         }
     }
+    if (!SeparatedFinite(vec4f(n,polar)) || !SeparatedFinite(vec4f(w,0))) { return AngularArc(); }
     return AngularArc(n,w,polar);
 }
 
 fn SeparatedSky(n0: vec3f, w0: vec3f, integral: vec2f, o: SeparatedOrbit, quality: f32) -> vec3f {
     let arc = AdvanceAngular(n0,w0,integral.x,o.a,quality);
+    if (all(arc.n==vec3f(0))) { return vec3f(0); }
     var n = arc.n;
     var w = arc.w;
     let a2 = o.a*o.a;
@@ -312,8 +350,7 @@ fn StartSeparated(origin: vec3f, direction: vec3f, spin: f32, charge: f32,
         start.time = b+sqrt(d);
         x = closest-sqrt(d)*direction;
     }
-    let r = KerrSchildRadius(x,a,1.0);
-    let fade = RadialFade(r).x;
+    let fade = RadialFade(KerrSchildRadius(x,a,1.0)).x;
     let geo = ComputeGeometryScalars(x,a,q,fade,1.0,false);
     let p = GetObserverMomentum(direction,vec4f(x,0),a,q,fade,1.0,false,mode,velocity);
     if (all(p == vec4f(114514.0)) || (mode == 0 && geo.f >= 1.0)) {
@@ -325,19 +362,23 @@ fn StartSeparated(origin: vec3f, direction: vec3f, spin: f32, charge: f32,
     result.energy = -p.w;
     start.result = result;
     if (result.energy <= 0.0) { start.trapped = true; return start; }
-    let radius = sqrt(r*r+a*a);
-    let axes = vec3f(radius,r,radius);
-    let n = normalize(x/axes);
-    let tangent = (p.xyz/result.energy)*axes;
-    let w = tangent-dot(n,tangent)*n;
-    let j = cross(n,w);
-    let carter = dot(j.xz,j.xz)-a*a*n.y*n.y;
-    let k = max(0.0,carter+(j.y-a)*(j.y-a));
-    let b = 2.0*a*(a-j.y)-k;
-    let v = dot(vec3f(r*x.x,(r*r+a*a)*n.y,r*x.z),RaiseIndex(p,geo).xyz)/result.energy;
+    let initial = InitializeSeparatedRay(x,p,a,q2,1.0,false);
+    let r = initial.r;
+    let n = initial.n;
+    let w = initial.w/result.energy;
+    let l = initial.l/result.energy;
+    let e2 = result.energy*result.energy;
+    let k = initial.k/e2;
+    let physical = PhysicalOrbit(initial,a,q2,result.energy);
+    let b = physical.b/e2;
+    let v = (r*r+a*a*n.y*n.y)*initial.dr/result.energy;
+    if (!SeparatedFinite(vec4f(r,b,physical.c,v)) || !SeparatedFinite(vec4f(w,k))) {
+        start.result = InvalidSeparatedRay();
+        return start;
+    }
     let inward = v > 0.0;
     let horizon = 0.5+sqrt(max(0.0,0.25-(a*a+q2)));
-    let o = OuterOrbit(SeparatedOrbit(a,q2,j.y,k,b,0,0,0,0),horizon,r,v);
+    let o = OuterOrbit(SeparatedOrbit(a,q2,l,k,b,physical,0,0,0,0),horizon,r);
     start.n = n;
     start.w = w;
     start.r = r;
@@ -367,6 +408,7 @@ fn FinishSeparated(ray: SeparatedStart, quality: f32) -> TraceResult {
     let inward = v > 0.0;
     let o = ray.orbit;
     let detail = max(quality,1.0);
+    if (detail*8.0>f32(MAX_RADIAL_PANELS)) { return InvalidSeparatedRay(); }
     var integral = vec3f(0);
     let start = min(r,100.0);
     if (o.root >= 100.0) {
@@ -382,6 +424,9 @@ fn FinishSeparated(ray: SeparatedStart, quality: f32) -> TraceResult {
         integral += FarSegment(select(max(r,100.0),100.0,inward),TRACE_BOUNDARY,0.0,o,detail);
     }
     result.direction = SeparatedSky(ray.n,ray.w,integral.xy,o,detail);
+    if (!SeparatedFinite(vec4f(result.direction,result.energy)) || all(result.direction==vec3f(0))) {
+        return InvalidSeparatedRay();
+    }
     result.status = TRACE_ESCAPED;
     return result;
 }
