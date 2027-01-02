@@ -5,7 +5,7 @@ fn TraceScreen(uv: vec2<f32>) -> TraceResult {
     }
     let frame = ObserverTetrad(camera.observerU,camera.observerE1,camera.observerE2,camera.observerE3,camera.velocity.w > 0.5);
     var debug = 0;
-    if (DIAGNOSTICS_ENABLED) { debug = select(i32(DiagnosticMode()),3,game.debugView == 4u); }
+    if (DIAGNOSTICS_ENABLED) { debug = i32(blackHole.nativeDebug); }
     let settings = RadiationSettings(emission.geometry,emission.material,emission.color,emission.effects,emission.jet,emission.control);
     let star = DenseStarSettings(emission.starSurface,emission.starControl);
     var ray: TraceResult;

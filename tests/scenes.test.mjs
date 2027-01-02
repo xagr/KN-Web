@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { Camera } from '../src/camera/camera.ts';
 import { DEFAULT_PARAMETERS } from '../src/physics/parameters.ts';
-import { gridPhaseBytes, horizonCompanion, needsAntiverse, optionalKey } from '../src/renderer/optional-scenes.ts';
+import { gridPhaseBytes, horizonCompanion, needsAntiverse, optionalKey, separatedDiagnostic } from '../src/renderer/optional-scenes.ts';
 import { renderSize } from '../src/renderer/render-size.ts';
-import { prepassFrame } from '../src/renderer/uniform-layout.ts';
+import { prepassFrame, UniformData } from '../src/renderer/uniform-layout.ts';
 
 const outside = [0, 0, 24];
 const scene = (overrides, position = outside) => optionalKey({ ...DEFAULT_PARAMETERS, ...overrides }, position);
@@ -54,6 +55,33 @@ test('media combinations respect diagnostics, RK4 and multi-hole overrides', () 
   assert.equal(scene({ ...disk, separated: false }), '');
   assert.equal(scene({ ...disk, separated: false, imaginaryCharge: true, spatialGrid: 2 }), 'imaginary:2');
   for (const kind of ['binary', 'multiple']) assert.equal(scene({ ...disk, scene: kind }), kind);
+});
+
+test('step and magnification diagnostics use the frame uniforms in every solver', () => {
+  const frame = { width: 641, height: 361, time: 0, deltaTime: 0 };
+  const camera = new Camera().basis();
+  const data = new UniformData();
+  for (const [solver, key] of [
+    [{}, 'separated-media-debug'],
+    [{ imaginaryCharge: true }, 'separated-media-debug-imaginary'],
+    [{ separated: false }, ''],
+    [{ scene: 'binary' }, 'binary'],
+    [{ scene: 'multiple' }, 'multiple'],
+  ]) {
+    for (const [view, mode] of [[{ nativeDebug: 3 }, 3], [{ nativeDebug: 6 }, 6], [{ debugView: 4 }, 3]]) {
+      const p = { ...DEFAULT_PARAMETERS, ...solver, ...view };
+      assert.equal(scene(p), key);
+      const separated = key.startsWith('separated');
+      assert.equal(separatedDiagnostic(key), separated);
+      const full = { ...frame, prepass: p.prepass && !separatedDiagnostic(key) };
+      for (const size of [full, prepassFrame(full)]) {
+        data.update(size, p, camera);
+        assert.equal(data.blackHole[7], Number(separated));
+        assert.equal(data.blackHole[10], mode);
+      }
+      assert.equal(p.prepass, true);
+    }
+  }
 });
 
 test('only request the opposite sky when the signed ray can reach it', () => {

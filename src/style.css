@@ -42,6 +42,7 @@ button:disabled { opacity: .5; cursor: wait; }
 button:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
 .panel-toggle { position: fixed; top: 16px; left: 24px; z-index: 2; margin: 0; }
 .controls { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 12px; margin-top: 20px; font-size: 14px; }
+#diagnostic-note { grid-column: 1 / -1; margin: 0; color: #a8bbd8; line-height: 1.6; }
 input, select { min-width: 0; width: 100%; padding: 8px; border: 1px solid #63728b; border-radius: 5px; background: #101c2d; color: inherit; font: inherit; }
 input:focus-visible, select:focus-visible { outline: 2px solid #a8d5ff; outline-offset: 2px; }
 input:disabled { opacity: .5; }

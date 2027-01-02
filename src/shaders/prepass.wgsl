@@ -14,7 +14,7 @@ struct PrepassOutput {
     @location(1) volumetric: vec4<f32>,
 };
 fn EncodeTrace(ray: TraceResult) -> PrepassOutput {
-    let debug = select(i32(DiagnosticMode()),3,game.debugView == 4u);
+    let debug = i32(blackHole.nativeDebug);
     let energyFlag = select(0.0,0.2,ray.energy < 0.0 && (!MaximalExtensionEnabled() || (debug != 3 && !(debug == 4 && ray.status == TRACE_OPAQUE))));
     if (IsSkyStatus(ray.status)) {
         let shift = BackgroundFrequencyShift(ray.energy,blackHole.backShiftMax);
@@ -114,7 +114,7 @@ fn CompositeLens(uv: vec2f, textureUv: vec2f, data: PrepassOutput, direction: ve
     if (DIAGNOSTICS_ENABLED) {
         let view = FragUvToDir(textureUv,tan(game.fovRadians*0.5),game.resolution);
         let magnification = DebugMagnification(dpdx(direction),dpdy(direction),dpdx(view),dpdy(view));
-        if (DiagnosticMode() == 6.0 && textureUv.y > 0.5) {
+        if (blackHole.nativeDebug == 6.0 && textureUv.y > 0.5) {
             sky = vec4<f32>(sky.rgb*magnification,sky.a);
         }
     }

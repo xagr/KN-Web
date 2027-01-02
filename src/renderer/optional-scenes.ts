@@ -1,6 +1,6 @@
 import { MediaBatch } from './media-batch.ts';
 import { SparseTrace } from './sparse.ts';
-import { metricCharge, type Parameters } from '../physics/parameters.ts';
+import { diagnosticMode, metricCharge, type Parameters } from '../physics/parameters.ts';
 import { radiationMask } from './radiation-variants.ts';
 import { packSystem } from '../physics/multiple.ts';
 import { UNIFORM_SIZES } from './uniform-layout.ts';
@@ -48,7 +48,7 @@ export function optionalKey(p: Parameters, position?: readonly number[]): string
     // A single signed-r solver covers both sides of the horizon. Only compile
     // material combinations actually requested, with one dynamic diagnostic path.
     const mask = radiationMask(p);
-    const diagnostic = p.debugView === 4 || p.nativeDebug !== 0;
+    const diagnostic = diagnosticMode(p) !== 0;
     if (mask || diagnostic) {
       const variant = diagnostic ? 'debug' : p.specializeRadiation ? mask : 7;
       return `separated-media-${variant}${p.imaginaryCharge ? '-imaginary' : ''}`;
@@ -78,7 +78,13 @@ export function gridPhaseBytes(width: number, height: number, limit: number, cap
   return stride * Math.min(pixels,Math.floor(limit/stride));
 }
 
-// Each optional path is published only after both lens passes are ready.
+// As in RecordWorldScene, diagnostics need the ray at each actual pixel.
+// Keep the user's prepass preference for ordinary frames and RK4 fallback.
+export function separatedDiagnostic(key: string): boolean {
+  return key.startsWith('separated-media-debug');
+}
+
+// Each optional path is published only after its required passes are ready.
 // Ordinary single-hole frames need neither the worldline nor extra bindings.
 export class OptionalScene {
   private grid?: { noise: GPUBindingResource[]; capacity: number; layout: GPUBindGroupLayout; full: UniformBuffers; half: UniformBuffers };
@@ -92,7 +98,7 @@ export class OptionalScene {
     return p.prepass && p.spatialGrid <= 0 ? this.computeWarning : '';
   }
 
-  private prepass!: GPURenderPipeline;
+  private prepass?: GPURenderPipeline;
   private composite!: GPURenderPipeline;
   private full!: GPUBindGroup;
   private half!: GPUBindGroup;
@@ -106,6 +112,7 @@ export class OptionalScene {
     const scene = new OptionalScene();
     try {
       const computeMedia = key === 'separated-media-1' || key === 'separated-media-3';
+      const debug = separatedDiagnostic(key);
       const binary = key === 'binary';
       const multi = binary || key === 'multiple';
       let layout = full.layout;
@@ -139,7 +146,6 @@ export class OptionalScene {
           ]);
           let screen = pair.default+'\n'+shader.default;
           const media = key.startsWith('separated-media');
-          const debug = key.startsWith('separated-media-debug');
           const mask = debug ? 7 : media ? Number(key.split('-')[2]) : 0;
           const transport = media || key.startsWith('separated-transport');
           if (transport || key.startsWith('separated-grid')) {
@@ -233,9 +239,12 @@ export class OptionalScene {
       const module = await checkedModule(device,key,code);
       signal.throwIfAborted();
       const configs = [
-        { entryPoint:scene.grid ? 'fs_grid_prepass' : 'fs_prepass', layouts:[layout], formats:['rgba32float','rgba16float'] },
         { entryPoint:scene.grid ? 'fs_grid_composite' : 'fs_composite', layouts:[layout,background,passes.prepassLayout], formats:['rgba16float'] },
       ];
+      if (!debug) configs.push({
+        entryPoint:scene.grid ? 'fs_grid_prepass' : 'fs_prepass',
+        layouts:[layout], formats:['rgba32float','rgba16float'],
+      });
       const render = Promise.all(configs.map(config=>device.createRenderPipelineAsync({
         label: `${key} / ${config.entryPoint}`,
         layout: device.createPipelineLayout({ bindGroupLayouts: config.layouts }),
@@ -243,7 +252,7 @@ export class OptionalScene {
         fragment: { module,entryPoint:config.entryPoint,constants,
           targets:config.formats.map(format=>({ format:format as GPUTextureFormat })) },
       })));
-      const [[prepass,composite],media] = await Promise.all([render,compute]);
+      const [[composite,prepass],media] = await Promise.all([render,compute]);
       signal.throwIfAborted();
       scene.compute = media;
       // Lens frames always use the composite, including full-resolution tracing.
@@ -258,11 +267,12 @@ export class OptionalScene {
 
   encode(device: GPUDevice, passes: ScenePasses, encoder: GPUCommandEncoder, target: GPUTextureView,
     background: GPUBindGroup, p: Parameters): void {
+    const prepass = p.prepass ? this.prepass : undefined;
     if (this.grid) {
       const { capacity,layout,full,half } = this.grid;
       const w = half.data.game[0], h = half.data.game[1];
       const limit = Math.min(device.limits.maxStorageBufferBindingSize,device.limits.maxBufferSize);
-      const cache = p.prepass && p.spatialGrid > 0;
+      const cache = prepass && p.spatialGrid > 0;
       const size = gridPhaseBytes(cache ? w : 1,cache ? h : 1,limit,capacity);
       if (this.phases?.size !== size) {
         this.releasePhases();
@@ -277,13 +287,12 @@ export class OptionalScene {
       this.count = p.holeCount;
       this.time = p.binaryTime;
     }
-    const media = p.prepass && p.spatialGrid <= 0 ? this.compute : undefined;
+    const media = prepass && p.spatialGrid <= 0 ? this.compute : undefined;
     if (!media) {
       this.compute?.batch?.release();
       this.compute?.sparse?.release();
     }
-    passes.encodePrepared(encoder,target,this.full,this.half,background,p.prepass,true,
-      this.prepass,this.composite,media);
+    passes.encodePrepared(encoder,target,this.full,this.half,background,prepass,true,this.composite,media);
   }
 
   releasePhases(): void {

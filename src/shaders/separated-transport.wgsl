@@ -362,7 +362,9 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
     var result = TraceResult(vec3f(0),TRACE_STOPPED,0u,0.0,vec4f(0),1.0);
     if (CURVED_MEDIA) { result.accumulated.a = 1.0; }
     let extended = MaximalExtensionEnabled();
-    let debug = select(0,i32(DiagnosticMode()),DIAGNOSTICS_ENABLED);
+    // Like WorldSingleDebug, leave shift and magnification to the sky stages.
+    let modeId = i32(blackHole.nativeDebug);
+    let debug = select(0,modeId,DIAGNOSTICS_ENABLED && modeId != 4 && modeId != 6);
     let a = blackHole.spin*CONST_M;
     let q = blackHole.charge*CONST_M;
     let q2 = MetricQ2(q);
@@ -421,7 +423,11 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
         return result;
     }
     if (debug==2) {
-        result.accumulated = vec4f(DebugInitialMomentum(p,vec4f(x,0),mode,sheet,a,q,fade,outgoing,camera.velocity.xyz),1);
+        // NPGS SingleMomentumDiagnostic uses the local observer energy, not -p_t.
+        // Camera rays are emitted with unit energy in the observer's frame.
+        let error = abs(dot(p,RaiseIndex(p,geo)))/max(dot(p,p),1e-20);
+        let energy = select(1.0,-dot(p,camera.observerU),mode == -1);
+        result.accumulated = vec4f(f32(error < 1e-4),f32(energy < 0.0),min(1.0,abs(energy)),0);
         result.status = TRACE_OPAQUE;
         return result;
     }
@@ -604,10 +610,7 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
         r = next;
         let escape = abs(r)==SeparatedBoundary();
         if (debug==3) {
-            let count = AngularSteps(integral.x,sqrt(dot(w0,w0)+ae*ae),detail);
-            if (count==0) { return InvalidSeparatedRay(); }
-            result.steps = select(0u,u32(count),a!=0.0 || grid || content);
-            if (escape || terminate) { return result; }
+            if (escape || terminate) { break; }
         } else if (hit>=0 || surfaceHit || escape) {
             if (CURVED_MEDIA) {
                 arc = StreamAngular(integral.x,o);
@@ -664,8 +667,17 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
             dir = -dir;
         }
     }
+    // The plan uses the total Mino interval across all radial legs. An
+    // analytic spherical rotation without intermediate reads takes no steps.
+    if (debug==3 && (a!=0.0 || grid || content)) {
+        let count = AngularSteps(integral.x,sqrt(dot(w0,w0)+ae*ae),detail);
+        if (count==0) { return InvalidSeparatedRay(); }
+        result.steps = u32(count);
+    }
     if (debug==1) {
-        result.accumulated = AddMaterialLayer(result.accumulated,vec3f(0,0.3,0.3),1.0);
+        let captured = !extended && !naked && r==stop;
+        let color = select(vec3f(0,0.3,0.3),vec3f(0,0.5,0),captured);
+        result.accumulated = AddMaterialLayer(result.accumulated,color,1.0);
         result.status = TRACE_OPAQUE;
     }
     return result;

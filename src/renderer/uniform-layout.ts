@@ -1,7 +1,7 @@
 import type { CameraBasis } from '../camera/camera.ts';
 import type { TetradFrame } from '../physics/observer-trajectory.ts';
 import { radiusLightYears } from './temporal.ts';
-import { metricCharge, type Parameters } from '../physics/parameters.ts';
+import { diagnosticMode, metricCharge, type Parameters } from '../physics/parameters.ts';
 
 // Byte sizes and float-word offsets are documented in docs/uniform-layout.md.
 export const UNIFORM_SIZES = [32, 64, 144, 128] as const;
@@ -16,6 +16,7 @@ export interface FrameData {
   cameraVelocity?: readonly [number,number,number];
   jitter?: readonly [number, number];
   postProcessing?: boolean;
+  prepass?: boolean;
 }
 
 // NPGS allocates floor(full/2), clamped to 1, but passes full*0.5 as
@@ -39,8 +40,8 @@ export class UniformData {
     const single = parameters.scene === 'single';
     const extended = single && parameters.maximalExtension;
     this.blackHole.set([parameters.massSolar, parameters.spin, metricCharge(parameters), single ? parameters.observerMode : 0,
-      Number(parameters.frequencyShift), parameters.backShiftMax, parameters.backgroundBrightness, Number(!parameters.prepass), parameters.spatialGrid,
-      frame.tetrad?.position[3] ?? (frame.simulationTime ?? frame.time)*299792458/radiusLightYears(parameters.massSolar)/9460730472580800, parameters.debugView === 4 ? 3 : parameters.nativeDebug, 0,
+      Number(parameters.frequencyShift), parameters.backShiftMax, parameters.backgroundBrightness, Number(!(frame.prepass ?? parameters.prepass)), parameters.spatialGrid,
+      frame.tetrad?.position[3] ?? (frame.simulationTime ?? frame.time)*299792458/radiusLightYears(parameters.massSolar)/9460730472580800, diagnosticMode(parameters), 0,
       Number(extended), extended ? frame.tetrad?.sign ?? parameters.universeSign : 1,
       extended ? parameters.universeIndex : 0, 0]);
     this.emission.set([

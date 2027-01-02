@@ -13,7 +13,6 @@ export interface Parameters {
   maximalExtension: boolean;
   specializeExtension: boolean;
   specializeRadiation: boolean;
-  specializeDiagnostics: boolean;
   universeSign: 1 | -1;
   universeIndex: 0 | 1 | 2;
   denseStarEnabled: boolean;
@@ -79,6 +78,11 @@ export interface Parameters {
   debugView: DebugView;
 }
 
+// The step preview is a shortcut for the same diagnostic in every solver.
+export function diagnosticMode(p: Parameters): Parameters['nativeDebug'] {
+  return p.debugView === 4 ? 3 : p.nativeDebug;
+}
+
 // Match NPGS: mass in solar masses, spin a* and charge Q* dimensionless.
 // GPU positions are in Rs (CONST_M = 0.5); camera motion preserves native world ly.
 export const DEFAULT_PARAMETERS: Readonly<Parameters> = Object.freeze({
@@ -86,7 +90,7 @@ export const DEFAULT_PARAMETERS: Readonly<Parameters> = Object.freeze({
   // Native Application.cpp startup configuration: inner > outer and rate below
   // the jet visibility threshold. Preserve these values and the existing sky.
   separated: true,
-  maximalExtension: false, specializeExtension: true, specializeDiagnostics: true, specializeRadiation: true, universeSign: 1, universeIndex: 0,
+  maximalExtension: false, specializeExtension: true, specializeRadiation: true, universeSign: 1, universeIndex: 0,
   denseStarEnabled: false, denseStarRadius: 0,
   denseStarBlackbodyIntensityExponent: 4, denseStarRedshiftColorExponent: 1,
   denseStarRedshiftIntensityExponent: 4, denseStarBrightness: 1,

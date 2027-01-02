@@ -314,6 +314,6 @@ fn TraceSystem(direction: vec3<f32>, debug: i32) -> TraceResult {
 }
 
 fn TraceScreen(uv: vec2<f32>) -> TraceResult {
-    let debug = select(i32(DiagnosticMode()),3,game.debugView==4u);
+    let debug = i32(blackHole.nativeDebug);
     return PackDiagnostic(TraceSystem(ScreenDirection(uv),debug),debug,2048.0,blackHole.backShiftMax);
 }

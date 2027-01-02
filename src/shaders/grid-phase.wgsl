@@ -72,7 +72,11 @@ fn GridScreenRay(pixel: vec2u, scale: f32) -> TraceResult {
     }
     let ray = TraceSeparatedGrid(direction,uv);
     if (DIAGNOSTICS_ENABLED) {
-        return PackDiagnostic(ray,i32(DiagnosticMode()),f32(ray.steps)+128.0,blackHole.backShiftMax);
+        // SingleSeparated maps planned angular steps N to N / (N + 128).
+        var packed = PackDiagnostic(ray,i32(blackHole.nativeDebug),f32(ray.steps)+128.0,blackHole.backShiftMax);
+        // In the separated media path alpha is remaining transmission.
+        if (packed.status == TRACE_OPAQUE) { packed.accumulated.a = 0.0; }
+        return packed;
     }
     return ray;
 }
@@ -128,7 +132,6 @@ fn GridSample(pixel: vec2u, data: ptr<function,PrepassOutput>) -> bool {
     let coords = array<vec2u,4>(base,base+select(vec2u(0,1),vec2u(1,0),offset.x==1u),
                                  base+vec2u(0,1),base+vec2u(1,1));
     let corners = 1u << (offset.x+offset.y);
-    if (DIAGNOSTICS_ENABLED && DiagnosticMode() == 6.0 && corners > 1u) { return false; }
     var ids = vec4u(0);
     var samples: array<vec4f,4>;
     var distortion = vec3f(0);
@@ -153,7 +156,7 @@ fn GridSample(pixel: vec2u, data: ptr<function,PrepassOutput>) -> bool {
 fn fs_grid_composite(input: VertexOutput) -> @location(0) vec4f {
     let uv = input.position.xy/game.resolution;
     var data: PrepassOutput;
-    if (blackHole.fullTrace > 0.5 || !GridSample(vec2u(input.position.xy),&data)) {
+    if (DIAGNOSTICS_ENABLED || blackHole.fullTrace > 0.5 || !GridSample(vec2u(input.position.xy),&data)) {
         data = EncodeTrace(GridScreenRay(vec2u(input.position.xy),1.0));
     }
     let shift = length(data.distortion.xyz);

@@ -339,6 +339,6 @@ fn ReadDenseSurface(base: vec4f, n: vec3f, time: f32, o: TransportOrbit) -> vec4
     let point = vec4f(vec3f(sqrt(rr),r,sqrt(rr))*n,time);
     var settings = DenseStarSettings(emission.starSurface,emission.starControl);
     settings.control.z = f32(MaximalExtensionEnabled());
-    let star = ShadeDenseSurface(vec4f(0),point,o.a/rr,energy,blackHole.blackHoleTime,i32(DiagnosticMode()),settings);
+    let star = ShadeDenseSurface(vec4f(0),point,o.a/rr,energy,blackHole.blackHoleTime,i32(blackHole.nativeDebug),settings);
     return AddMaterialLayer(base,star.rgb,star.a);
 }
