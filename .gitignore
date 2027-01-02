@@ -6,6 +6,7 @@ tools/physics-check/target/
 tests/generated/
 docs/
 reference/
-tests/
+tests/*
+!tests/scenes.test.mjs
 tools/
 计划.md

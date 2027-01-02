@@ -24,34 +24,10 @@ npm run dev
 支持条件及实测边界见 [浏览器兼容说明](docs/browser-compatibility.md)。
 
 ```sh
-npm test                              # 快速 CPU 回归
-npm run build                         # TypeScript 检查 + Vite 构建
-npm run test:m0-ui                    # 本机 Chrome 专业探索回归
-npm run m0 -- --all --gpu             # 定帧能力矩阵，两轮反序回放并按需采集 GPU 时间
-npm run test:module -- emission        # 盘 / 喷流函数 + 完整光线原 GLSL 对照
-npm run test:module -- observer grid   # 按需选择多个模块，共享依赖只执行一次
-npm run test:render                    # 139 场景全 / 半渲染、背景、采样和参数回读
-npm run test:module -- specialization  # 已启用优化的参考路径对照
-npm run test:all                       # 完整验证；不含已删除的一次性性能实验
-npm run test:module -- all --plan      # 只显示去重后的命令
-npm run test:clean                     # 预览 generated 清理范围
-npm run test:clean -- --apply          # 保留图片 / 论文数据，删除可重建中间文件
-npm run preview                       # http://127.0.0.1:4173/
+npm test          # 场景分派、预计算尺寸与双洞轨道检查
+npm run build     # TypeScript 检查和 Vite 生产构建
+npm run preview   # http://127.0.0.1:4173/
 ```
-
-原生 GPU 对照是可选开发验证工具，需要 macOS Metal、Rust/Cargo、Python 3、glslangValidator；不属于前端运行依赖。图像与后处理验证另需 Python Pillow；TAA 宿主对照另需 clang++ 和 GLM（当前路径 `/opt/homebrew/include`）。原函数快照位于 `reference/`；六组星空资产位于 `public/cubemaps/`，校验清单位于 `reference/extension-cubemaps.json`。
-
-### M0 定帧回放
-
-需要本机已安装支持 WebGPU 的 Chrome。直接执行 `npm run m0` 会在独立浏览器中回放 KN 星空的分离变量、RK4 预计算和 RK4 全追踪。每轮使用独立的参数、相机和时钟，线上页面不启动采集。结果位于命令打印的 `docs/validation/m0/` 子目录，包含源码与资源快照、SHA-256、完整场景、画面、实际管线、逐帧耗时与汇总。后续轮次会核对首轮 PNG 和全、半尺寸 uniform 的哈希。
-
-```sh
-npm run m0 -- disk disk-jet disk-rk4 --size 1280x720 --warmup 2 --seconds 5 --rounds 3 --gpu
-npm run m0 -- kn disk --size 1280x720 --warmup 5 --seconds 30 --rounds 3
-npm run m0 -- --from "$RUN_DIR" --rounds 1  # RUN_DIR 为首次运行打印的目录
-```
-
-`--from` 仅用于可信的本地运行目录，复用已校验的代码、资源和场景。默认 320×180、预热至少 3 帧、采 12 帧，仅作功能检查。完成吞吐量与浏览器动画回调分开记录。加 `--gpu` 请求分段时间戳，缺测为 `null`。分块补算会分别记录 `collect`（收集像素）和 `refine`（集中追踪）。合成耗时包含片元内直接补算的光线。Metal 上各段 `gpuMs` 可能重叠，不能相加。逐帧 `gpuSpanMs` 取最早开始到最晚结束的跨度，包含段间空隙。专业面板将鼠标悬停在积分器名称上可查看已提交管线。
 
 ## 黑洞场景与电荷
 
@@ -142,7 +118,7 @@ src/renderer/buffers.ts         uniform / bind group / GPU 回读
 src/physics/observer-trajectory.ts 原 C++ 四维轨迹积分与标架输运
 src/physics/parameters.ts       默认值与参数范围
 src/camera/                     键鼠相机
-reference/                     原始依据
+tests/scenes.test.mjs          无需 GPU 的场景回归
 ```
 
 [Uniform 布局](docs/uniform-layout.md)
