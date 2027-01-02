@@ -33,8 +33,10 @@ import { UniformBuffers } from './buffers.ts';
 import { WEBGPU_REQUIREMENTS } from './webgpu-support.ts';
 import { FrameLoop, CompletedFpsCounter } from './frame-loop.ts';
 
-function sceneSource(screen = singleScreen): string {
-  return [commonShader,geometryShader,coordinatesShader,diagnosticsShader,gridShader,emissionShader,
+function sceneSource(screen = singleScreen, noiseLut = false): string {
+  // The procedural definitions remain self-contained for RK4 and offline probes.
+  const material = noiseLut ? emissionShader.replace(/fn PerlinNoise(1D)?\(/g,'fn ProceduralNoise$1(') : emissionShader;
+  return [commonShader,geometryShader,coordinatesShader,diagnosticsShader,gridShader,material,
     denseStarShader,geodesicShader,extensionShader,backgroundShader,spectrumShader,hdrShader,
     fullscreenShader,screen,prepassShader].join('\n');
 }

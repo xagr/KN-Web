@@ -1,10 +1,26 @@
+import type { MediaBatch } from './media-batch.ts';
+import type { SparseTrace } from './sparse.ts';
+import { createMaterialNoise } from './material-noise.ts';
+import type { FrameProbe } from './frame-probe.ts';
 import type { Parameters } from '../physics/parameters.ts';
 import { radiationVariant } from './radiation-variants.ts';
 
+export const MEDIA_GROUP_SIZE = 8;
+
+export interface MediaPrepass {
+  trace: GPUComputePipeline;
+  sparse?: SparseTrace;
+  batch?: MediaBatch;
+  // Live full-size game uniform. Twice the half size loses an odd border.
+  game: Float32Array;
+}
+
+const PREPASS_FORMATS = ['rgba32float','rgba16float'] as const;
 type GridMode = Parameters['spatialGrid'];
 const GRID_MODES: readonly GridMode[] = [-1, 0, 1, 2];
 
 export class ScenePasses {
+  probe?: FrameProbe;
   readonly prepassLayout: GPUBindGroupLayout;
   private readonly device: GPUDevice;
   private readonly pipelines = new Map<string, GPURenderPipeline[]>();
@@ -13,14 +29,32 @@ export class ScenePasses {
   private readonly radiationRequests = new Set<string>();
   private compileRadiation?: (mode: GridMode, mask: number) => Promise<GPURenderPipeline[]>;
   private disposed = false;
+  private noise?: ReturnType<typeof createMaterialNoise>;
+
+  // Shared by both passes and all lazily compiled material variants.
+  materialNoise(): GPUBindingResource[] {
+    const noise = this.noise ??= createMaterialNoise(this.device);
+    return [noise.view,noise.sampler];
+  }
   private textures: GPUTexture[] = [];
   private group?: GPUBindGroup;
+  private storageGroup?: GPUBindGroup;
+  private storageLayout?: GPUBindGroupLayout;
   private size = '';
+
+  // Group 1 bindings 0–6 belong to the sky in the fragment entry points.
+  get mediaOutputs(): GPUBindGroupLayout {
+    return this.storageLayout ??= this.device.createBindGroupLayout({
+      entries: PREPASS_FORMATS.map((format,i) => ({
+        binding: 7+i, visibility: GPUShaderStage.COMPUTE, storageTexture: { format },
+      })),
+    });
+  }
 
   private constructor(device: GPUDevice) {
     this.device = device;
     this.prepassLayout = device.createBindGroupLayout({ entries: [0,1].map(binding => ({
-      binding, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' },
+      binding, visibility: GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' },
     })) });
   }
 
@@ -92,9 +126,10 @@ export class ScenePasses {
     const size = `${width},${height}`;
     if (this.size === size) return;
     this.clearAttachments(); this.size = size;
-    this.textures = (['rgba32float','rgba16float'] as const).map((format,index) => this.device.createTexture({
+    this.textures = PREPASS_FORMATS.map((format,index) => this.device.createTexture({
       label: index === 0 ? 'Prepass direction × shift / status' : 'Prepass accumulated color',
-      size: [width,height], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      size: [width,height], format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
     }));
     this.group = this.device.createBindGroup({ layout: this.prepassLayout, entries: this.textures.map((texture,binding) => ({ binding, resource: texture.createView() })) });
   }
@@ -127,24 +162,58 @@ export class ScenePasses {
 
   encodePrepared(encoder: GPUCommandEncoder, target: GPUTextureView, full: GPUBindGroup,
     half: GPUBindGroup, background: GPUBindGroup, usePrepass: boolean, composite: boolean,
-    prepass: GPURenderPipeline, output: GPURenderPipeline): void {
-    if (usePrepass) {
-      const pass = encoder.beginRenderPass({ label: 'Half resolution KN prepass', colorAttachments: this.textures.map(texture => ({
+    prepass: GPURenderPipeline, output: GPURenderPipeline, media?: MediaPrepass): void {
+    let edges: GPUBindGroup | undefined;
+    if (usePrepass && media) {
+      const {trace, batch, sparse, game} = media;
+      const outputs = this.storageGroup ??= this.device.createBindGroup({
+        layout: this.mediaOutputs,
+        entries: this.textures.map((texture,i) => ({ binding: 7+i, resource: texture.createView() })),
+      });
+      const pass = encoder.beginComputePass({ label: 'Half resolution media prepass',
+        timestampWrites: this.probe?.pass('prepass',batch?.label ?? trace.label) });
+      const { width,height } = this.textures[0];
+      if (batch) {
+        batch.encode(pass,half,outputs,width,height);
+      } else {
+        pass.setPipeline(trace);
+        pass.setBindGroup(0,half);
+        pass.setBindGroup(1,outputs);
+        pass.dispatchWorkgroups(Math.ceil(width/MEDIA_GROUP_SIZE),Math.ceil(height/MEDIA_GROUP_SIZE));
+      }
+      pass.end();
+      if (sparse) {
+        edges = sparse.encode(encoder,full,this.group!,game[0],game[1],this.probe);
+        if (edges) output = sparse.resolve;
+      }
+    } else if (usePrepass) {
+      const pass = encoder.beginRenderPass({ label: 'Half resolution KN prepass',
+        timestampWrites: this.probe?.pass('prepass',prepass.label), colorAttachments: this.textures.map(texture => ({
         view: texture.createView(), clearValue: { r: 0,g: 0,b: 0,a: 0 }, loadOp: 'clear', storeOp: 'store',
       })) });
       pass.setPipeline(prepass); pass.setBindGroup(0,half); pass.draw(3); pass.end();
     }
     const pass = encoder.beginRenderPass({ label: usePrepass ? 'Full resolution KN composite' : 'Full resolution trace / diagnostic',
+      timestampWrites: this.probe?.pass(usePrepass ? 'composite' : 'full',output.label),
       colorAttachments: [{ view: target, clearValue: { r: 0,g: 0,b: 0,a: 1 }, loadOp: 'clear', storeOp: 'store' }],
     });
     pass.setPipeline(output); pass.setBindGroup(0,full); pass.setBindGroup(1,background);
     if (composite) pass.setBindGroup(2,this.group!);
+    if (edges) pass.setBindGroup(3,edges);
     pass.draw(3); pass.end();
   }
 
-  private clearAttachments(): void { this.textures.forEach(texture => texture.destroy()); this.textures = []; this.group = undefined; this.size = ''; }
+  private clearAttachments(): void {
+    this.textures.forEach(texture => texture.destroy());
+    this.textures = [];
+    this.group = undefined;
+    this.storageGroup = undefined;
+    this.size = '';
+  }
+
   dispose(): void {
     this.disposed = true; this.clearAttachments();
+    this.noise?.texture.destroy();
     this.radiationPipelines.clear(); this.radiationRequests.clear(); this.compileRadiation = undefined;
     this.pipelines.clear(); this.diagnosticPipelines.clear();
   }
