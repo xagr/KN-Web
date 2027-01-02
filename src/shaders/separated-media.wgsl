@@ -244,7 +244,6 @@ fn StreamShade(base: vec4f, left: StreamEvent, right: StreamEvent, a: StreamKnot
     let outgoing = chart<0.0;
     let x0 = left.position;
     let x1 = right.position;
-    let q = CONST_M*blackHole.charge;
     if (stream.boost && r1<1.6+pow(abs(blackHole.spin),2.0/3.0) && min(r0,r1)>0.0) {
         var origin = x0.xyz;
         var finish = x1.xyz;
@@ -262,26 +261,38 @@ fn StreamShade(base: vec4f, left: StreamEvent, right: StreamEvent, a: StreamKnot
                       * clamp(11.0-40.0*(o.a*o.a+o.q2),0.0,1.0);
     }
 
-    // The curved samplers reconstruct spatial momentum only at a visible
-    // sample. The temporal covector component is conserved across charts.
-    let energy = stream.unit*o.e;
+    let g = emission.geometry;
+    let disk = DISK_ENABLED && stream.disk && max(r0,r1)>=g.x && min(r0,r1)<=g.y;
+    let jet = JET_ENABLED && stream.jet && min(r0,r1)<30.0*g.x;
+    if (!disk && !jet) { return base; }
+    let flags = select(0u,1u,disk) | select(0u,2u,jet) | select(0u,4u,outgoing);
+    return ConsumeChord(base,x0,x1,stream.unit*o.e,flags);
+}
+
+// Inline and batched rays share both samplers, the two independent phases
+// and the exact disk-before-jet transfer order. The temporal covector is
+// conserved across charts. Spatial momentum is rebuilt at visible samples.
+fn IntegrateChord(base: vec4f, x0: vec4f, x1: vec4f, energy: f32, flags: u32) -> vec4f {
+    let a = blackHole.spin*CONST_M;
+    let q = blackHole.charge*CONST_M;
+    let outgoing = (flags & 4u)!=0u;
     let p = vec4f(0,0,0,-energy);
     let g = emission.geometry;
     let mat = emission.material;
     let c = emission.color;
     let settings = RadiationSettings(g,mat,c,emission.effects,emission.jet,emission.control);
     var color = base;
-    if (DISK_ENABLED && stream.disk && max(r0,r1)>=g.x && min(r0,r1)<=g.y) {
+    if ((flags & 1u)!=0u) {
         var phase = stream.phase.x;
         color = DiskColorExtended(color,x1,x0,p,p,energy,g.x,g.y,g.z,g.w,mat.z,mat.w,c.x,c.y,
-            stream.thermal.x,c.z,c.w,emission.effects.x,stream.thermal.y,1.0,o.a,q,outgoing,
+            stream.thermal.x,c.z,c.w,emission.effects.x,stream.thermal.y,1.0,a,q,outgoing,
             stream.angle,&phase,blackHole.blackHoleTime,game.time,settings,MaximalExtensionEnabled());
         stream.phase.x = phase;
     }
-    if (JET_ENABLED && stream.jet && min(r0,r1)<30.0*g.x) {
+    if ((flags & 2u)!=0u) {
         var phase = stream.phase.y;
         color = JetColor(color,x1,x0,p,p,energy,g.x,g.y,emission.jet.x,emission.jet.y,c.x,
-            emission.jet.z,mat.y,emission.jet.w,o.a,q,outgoing,&phase,blackHole.blackHoleTime,game.time,settings);
+            emission.jet.z,mat.y,emission.jet.w,a,q,outgoing,&phase,blackHole.blackHoleTime,game.time,settings);
         stream.phase.y = phase;
     }
     return color;

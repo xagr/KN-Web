@@ -1,3 +1,4 @@
+import { MediaBatch } from './media-batch.ts';
 import { SparseTrace } from './sparse.ts';
 import { metricCharge, type Parameters } from '../physics/parameters.ts';
 import { radiationMask } from './radiation-variants.ts';
@@ -109,6 +110,7 @@ export class OptionalScene {
       const multi = binary || key === 'multiple';
       let layout = full.layout;
       let code: string;
+      let batchSource = '';
       let constants: Record<string,number>;
       if (multi) {
         const [shader,orbit] = await Promise.all([
@@ -142,10 +144,11 @@ export class OptionalScene {
           const transport = media || key.startsWith('separated-transport');
           if (transport || key.startsWith('separated-grid')) {
             const capacity = transport ? 8 : 4;
-            const [phases,grid,readout,noise] = await Promise.all([
+            const [phases,grid,readout,inline,noise] = await Promise.all([
               import('../shaders/grid-phase.wgsl?raw'),
               transport ? import('../shaders/separated-transport.wgsl?raw') : import('../shaders/separated-grid.wgsl?raw'),
               transport ? import('../shaders/separated-media.wgsl?raw') : undefined,
+              transport ? import('../shaders/inline-media.wgsl?raw') : undefined,
               media ? import('../shaders/separated-noise.wgsl?raw') : undefined,
             ]);
             screen += '\nconst PHASE_CAPACITY = '+capacity+';\n'+phases.default+'\n'+grid.default+'\n'+(readout?.default ?? '');
@@ -162,6 +165,8 @@ export class OptionalScene {
             ] });
             scene.grid = { capacity,layout,full,half,noise:noise ? passes.materialNoise() : [] };
             if (noise) screen += '\n'+noise.default;
+            if (computeMedia) batchSource = source(screen,media);
+            if (inline) screen += '\n'+inline.default;
           }
           code = source(screen,media);
           constants = { IMAGINARY_CHARGE:Number(key.endsWith('-imaginary')),
@@ -178,20 +183,30 @@ export class OptionalScene {
       // Isolate the optional compute module. An unsupported compute entry
       // must not invalidate the separated fragment shader or change solvers.
       const prepareCompute = async () => {
-        const entry = await import('../shaders/media-prepass.wgsl?raw');
+        const [storage,entry] = await Promise.all([
+          import('../shaders/media-storage.wgsl?raw'),import('../shaders/media-prepass.wgsl?raw'),
+        ]);
         signal.throwIfAborted();
         const label = key+' / cs_trace';
-        const module = await checkedModule(device,label,code+'\n'+entry.default);
+        const module = await checkedModule(device,label,code+'\n'+storage.default+'\n'+entry.default);
         signal.throwIfAborted();
-        // BeginMedia still gates the jet on emission.control.y. Both stages
-        // must use the same specialization for the disk and disk+jet paths.
+        // BeginMedia gates the jet on emission.control.y. Keep the same
+        // specialization across recording, shading, retracing and repairs.
         const specialization = { ...constants, MEDIA_GROUP_SIZE, JET_ENABLED: 1 };
-        const [trace,edges] = await Promise.allSettled([
+        const prepareBatch = async () => {
+          const batch = await import('../shaders/media-batch.wgsl?raw');
+          signal.throwIfAborted();
+          const kernels = await checkedModule(device,key+' / batch',batchSource+'\n'+storage.default+'\n'+batch.default);
+          signal.throwIfAborted();
+          return MediaBatch.create(device,layout,passes.mediaOutputs,key,kernels,specialization);
+        };
+        const [trace,edges,batch] = await Promise.allSettled([
           device.createComputePipelineAsync({
             label, layout:device.createPipelineLayout({ bindGroupLayouts:[layout,passes.mediaOutputs] }),
             compute:{ module,entryPoint:'cs_trace',constants:specialization },
           }),
           SparseTrace.create(device,layout,background,passes.prepassLayout,key,module,specialization),
+          prepareBatch(),
         ]);
         signal.throwIfAborted();
         if (trace.status === 'rejected') throw trace.reason;
@@ -201,6 +216,12 @@ export class OptionalScene {
         } else {
           scene.computeWarning = '边缘补算管线失败，已改用分离变量片元补算。详情见控制台。';
           console.warn('边缘补算管线不可用，保留计算预追踪与分离变量片元合成',key,edges.reason);
+        }
+        if (batch.status === 'fulfilled') {
+          media.batch = batch.value;
+        } else {
+          scene.computeWarning += '分批预追踪失败，已使用分离变量直接预追踪。详情见控制台。';
+          console.warn('分批预追踪不可用，保留直接计算预追踪',key,batch.reason);
         }
         return media;
       };
@@ -257,12 +278,16 @@ export class OptionalScene {
       this.time = p.binaryTime;
     }
     const media = p.prepass && p.spatialGrid <= 0 ? this.compute : undefined;
-    if (!media) this.compute?.sparse?.release();
+    if (!media) {
+      this.compute?.batch?.release();
+      this.compute?.sparse?.release();
+    }
     passes.encodePrepared(encoder,target,this.full,this.half,background,p.prepass,true,
       this.prepass,this.composite,media);
   }
 
   releasePhases(): void {
+    this.compute?.batch?.release();
     this.compute?.sparse?.release();
     this.phases?.destroy();
     this.phases = undefined;
