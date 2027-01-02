@@ -3,12 +3,12 @@
 // its writes visible to the next kernel, including on partial tiles.
 override RECORD_CHORDS: bool;
 struct MediaBatchParams {
-    tileBase: u32, columns: u32, stride: u32,
+    tileBase: u32, columns: u32, stride: u32, step: u32,
 }
 struct MediaRay {
     distortion: vec4f,
     phase: vec2f, thermal: vec2f,
-    count: u32, energy: f32,
+    count: u32, energy: f32, jetEnd: u32,
 }
 struct MediaChord {
     x0: vec4f, x1: vec4f,
@@ -17,7 +17,7 @@ struct MediaChord {
     energy: f32, angle: f32, flags: u32, next: u32,
 }
 struct BatchRays {
-    pages: atomic<u32>,
+    extra: atomic<u32>,
     data: array<MediaRay>,
 }
 @group(2) @binding(2) var<uniform> batch: MediaBatchParams;
@@ -26,21 +26,49 @@ struct BatchRays {
 var<private> raySlot: u32;
 var<private> chordCount: u32;
 var<private> lastChord: u32;
-// Use consecutive slots for neighboring rays. Only long lists need
-// atomic allocation. Each extra page has a single writer/reader.
-const DIRECT = 6u;
-const PAGE = 2u;
+
+// Exclusive ends of the two ordered lists. Empty interior chords can
+// still change the phase at a later hit and must be sampled as before.
+var<private> diskEnd: u32;
+var<private> jetEnd: u32;
+
+// The disk tests the interpolated chord height before bending the sample.
+// Leave a margin for mix() rounding at a grazing endpoint.
+fn MayShadeDisk(a: vec3f, b: vec3f) -> bool {
+    let g = emission.geometry;
+    let roof = DiskSampleRoof(g.x,g.y,g.z,g.w,blackHole.spin*CONST_M);
+    let limit = roof+0.00001*(1.0+max(abs(a.y),abs(b.y)));
+    return !(min(a.y,b.y)>limit || max(a.y,b.y)<-limit);
+}
+
+// A fixed projection gives a lower bound on cylindrical radius. If both
+// endpoints project beyond the outer cone, convexity of |y| excludes the
+// whole chord. Enlarge the cone for the rational curve and f32 roundoff.
+// A zero axis or an inconclusive projection always retains the chord.
+fn MayShadeJet(a: vec3f, b: vec3f) -> bool {
+    let axis = a.xz+b.xz;
+    let radius = JetOuterRadius(emission.geometry.x,materialCurve.axialExtent)
+               + materialCurve.planarExtent;
+    let scale = max(abs(a),abs(b));
+    let pad = 0.0001*(1.0+radius+max(scale.x,scale.z)+scale.y);
+    let outer = radius+pad+0.25*abs(vec2f(a.y,b.y));
+    let projected = vec2f(dot(a.xz,axis),dot(b.xz,axis));
+    return !all(projected>outer*length(axis));
+}
+
+const DIRECT = 4u;
 const REPLAY = 0xffffffffu;
 
 fn BatchPixel(group: vec3u, lane: u32) -> vec2u {
     let side = MEDIA_GROUP_SIZE;
     let id = group.x;
+    // A batch visits one residue class of the linear tile index. Walk
+    // outwards from its middle to schedule the longest rays early.
     let rows = (textureDimensions(preDir).y+side-1u)/side;
     let total = rows*batch.columns;
-    let groups = min(batch.stride/(side*side),total-batch.tileBase);
-    // Start upper batches from the central side. Long rays near the
-    // hole can run while the GPU still has other tiles to schedule.
-    let tile = batch.tileBase+select(id,groups-1u-id,batch.tileBase<total/2u);
+    let groups = (total-batch.tileBase+batch.step-1u)/batch.step;
+    let offset = select(groups/2u+id/2u,groups/2u-1u-id/2u,id%2u==1u);
+    let tile = batch.tileBase+batch.step*offset;
     raySlot = group.x*side*side+lane;
     return vec2u(tile%batch.columns,tile/batch.columns)*side+vec2u(lane%side,lane/side);
 }
@@ -50,23 +78,27 @@ fn ConsumeChord(base: vec4f, x0: vec4f, x1: vec4f, energy: f32, flags: u32) -> v
     if (chordCount==REPLAY) { return base; }
     let slot = chordCount;
     chordCount++;
+    if ((flags&1u)!=0u && MayShadeDisk(x0.xyz,x1.xyz)) { diskEnd = chordCount; }
+    if ((flags&2u)!=0u && MayShadeJet(x0.xyz,x1.xyz)) { jetEnd = chordCount; }
+    // Neighboring rays share a plane for each direct slot. Beyond it,
+    // link only the extra slots actually used by this ray.
     if (slot<DIRECT) {
         lastChord = raySlot + slot*batch.stride;
-    } else if ((slot-DIRECT)%PAGE==0u) {
-        let first = DIRECT*batch.stride + PAGE*atomicAdd(&rays.pages,1u);
-        if (first+PAGE>arrayLength(&chords)) {
+    } else {
+        let first = DIRECT*batch.stride + atomicAdd(&rays.extra,1u);
+        if (first>=arrayLength(&chords)) {
             chordCount = REPLAY;
             stream.failed = true;
             return base;
         }
         chords[lastChord].next = first;
         lastChord = first;
-    } else {
-        lastChord++;
     }
     let shape = vec4f(materialCurve.relativeRadius,materialCurve.inverseStep,
                       materialCurve.axialExtent,materialCurve.planarExtent);
-    let next = lastChord+select(1u,batch.stride,slot<DIRECT);
+    // The last link is never dereferenced. A shared successor replaces
+    // the default plane stride before the next dispatch.
+    let next = lastChord+batch.stride;
     chords[lastChord] = MediaChord(x0,x1,materialCurve.left,materialCurve.right,
                                    shape,energy,stream.angle,flags,next);
     return base;
@@ -78,6 +110,9 @@ fn cs_record(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
     if (any(pixel >= textureDimensions(preDir))) { return; }
     let ray = GridScreenRay(2u*pixel,2.0);
     let pair = EncodeTrace(ray);
+    if (chordCount!=REPLAY && ray.status!=TRACE_INVALID) {
+        chordCount = max(diskEnd,jetEnd);
+    }
     if (chordCount==0u) {
         textureStore(preDir,pixel,pair.distortion);
         textureStore(preRGB,pixel,pair.volumetric);
@@ -85,7 +120,7 @@ fn cs_record(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
         // An earlier opaque chord can hide an invalid later interval.
         chordCount = REPLAY;
     }
-    rays.data[raySlot] = MediaRay(pair.distortion,stream.phase,stream.thermal,chordCount,ray.energy);
+    rays.data[raySlot] = MediaRay(pair.distortion,stream.phase,stream.thermal,chordCount,ray.energy,jetEnd);
 }
 
 @compute @workgroup_size(MEDIA_GROUP_SIZE, MEDIA_GROUP_SIZE)
@@ -94,7 +129,7 @@ fn cs_shade(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index
     if (any(pixel >= textureDimensions(preDir))) { return; }
     // cs_record is the sole allocator. Reset for the next dispatch pair
     // after all writers finish. Tile lane zero is always in bounds.
-    if (raySlot==0u) { atomicStore(&rays.pages,0u); }
+    if (raySlot==0u) { atomicStore(&rays.extra,0u); }
     let ray = rays.data[raySlot];
     if (ray.count==0u || ray.count==REPLAY) { return; }
     stream.phase = ray.phase;
@@ -110,7 +145,8 @@ fn cs_shade(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index
         materialCurve = MaterialCurve(chord.left,chord.right,shape.x,shape.y,
                                       shape.z,shape.w,SeparatedBoundary(),false);
         stream.angle = chord.angle;
-        color = IntegrateChord(color,chord.x0,chord.x1,chord.energy,chord.flags);
+        let flags = select(chord.flags & ~2u,chord.flags,i<ray.jetEnd);
+        color = IntegrateChord(color,chord.x0,chord.x1,chord.energy,flags);
         if (!SeparatedFinite(color)) {
             rays.data[raySlot].count = REPLAY;
             return;

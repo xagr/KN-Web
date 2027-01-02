@@ -196,9 +196,10 @@ export class OptionalScene {
         const label = key+' / cs_trace';
         const module = await checkedModule(device,label,code+'\n'+storage.default+'\n'+entry.default);
         signal.throwIfAborted();
-        // BeginMedia gates the jet on emission.control.y. Keep the same
-        // specialization across recording, shading, retracing and repairs.
-        const specialization = { ...constants, MEDIA_GROUP_SIZE, JET_ENABLED: 1 };
+        // encode() sends spatial grids to the fragment path. All compute
+        // kernels and the sparse resolve share this grid-free variant.
+        // BeginMedia still gates the jet on emission.control.y.
+        const specialization = { ...constants, MEDIA_GROUP_SIZE, JET_ENABLED: 1, GRID_FREE_MEDIA: 1 };
         const prepareBatch = async () => {
           const batch = await import('../shaders/media-batch.wgsl?raw');
           signal.throwIfAborted();

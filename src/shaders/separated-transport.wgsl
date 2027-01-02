@@ -155,6 +155,20 @@ fn TransportPrefix(ra: f32, rb: f32, partial: vec3f, branch: f32, chart: f32,
     return value;
 }
 
+// Only the grid-free compute entries opt in. Keep the original quadrature
+// table lookup for fragment consumers, including spatial grid crossings.
+override GRID_FREE_MEDIA: bool = false;
+
+fn TransportGaussNode(j: i32) -> vec2f {
+    if (!GRID_FREE_MEDIA) { return vec2f(GAUSS_NODES[j],GAUSS_WEIGHTS[j]); }
+    // Mirror the existing eight nodes into two four-element vectors. Preserve
+    // node order and the compensated sum, including the positive half.
+    let index = min(j,7-j);
+    let node = vec4f(GAUSS_NODES[0],GAUSS_NODES[1],GAUSS_NODES[2],GAUSS_NODES[3])[index];
+    let weight = vec4f(GAUSS_WEIGHTS[0],GAUSS_WEIGHTS[1],GAUSS_WEIGHTS[2],GAUSS_WEIGHTS[3])[index];
+    return vec2f(select(node,-node,j>=4),weight);
+}
+
 // Past-directed gamma is always nonpositive. A positive sentinel propagates
 // quadrature failure to the caller without entering the angular integrator.
 const INVALID_SEGMENT = vec3f(1,0,0);
@@ -211,7 +225,8 @@ fn TransportSegment(ra: f32, rb: f32, branch: f32, far: bool, m: TransportMap,
     for (var i=0; i<panels; i++) {
         let mid = start+(f32(i)+0.5)*h;
         for (var j=0; j<8; j++) {
-            let t = mid+0.5*h*GAUSS_NODES[j];
+            let node = TransportGaussNode(j);
+            let t = mid+0.5*h*node.x;
             let sh = sinh(t);
             var r: f32;
             var speed: f32;
@@ -258,7 +273,7 @@ fn TransportSegment(ra: f32, rb: f32, branch: f32, far: bool, m: TransportMap,
                     rate -= singular*vec3f(0,o.a,rt*rt+o.a*o.a);
                 }
             }
-            let term = GAUSS_WEIGHTS[j]*rate-comp;
+            let term = node.y*rate-comp;
             let next = sum+term;
             comp = (next-sum)-term;
             sum = next;
@@ -476,7 +491,7 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
     let hasLower = lower > -SeparatedBoundary();
     let hasUpper = upper < SeparatedBoundary();
     let bounded = hasLower && hasUpper;
-    let grid = blackHole.spatialGrid > 0.0;
+    let grid = !GRID_FREE_MEDIA && blackHole.spatialGrid > 0.0;
     let colored = blackHole.spatialGrid == 2.0;
     if (bounded && !grid && !content && debug!=3) { return result; }
     if (lower==upper) { return result; }

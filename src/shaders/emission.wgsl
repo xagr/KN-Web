@@ -261,6 +261,15 @@ fn IsJetVisible(AccretionRate: f32, JetBright: f32) -> bool {
     return true;
 }
 
+// Common upper bound on the linear sample height before curve displacement.
+// This also bounds the last chord that can affect the batched disk integral.
+fn DiskSampleRoof(inner: f32, outer: f32, thin: f32, hopper: f32, spin: f32) -> f32 {
+    let width = outer-inner;
+    let rise = 0.291*width+0.184*min(10.0,width);
+    let height = thin+max(0.0,hopper*(inner+abs(spin)-3.0))+hopper*rise;
+    return (max(1e-6,height)+materialCurve.axialExtent)*1.0001;
+}
+
 fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_cov: vec4<f32>, lastiP_cov: vec4<f32>, iE_obs: f32, InterRadius: f32, OuterRadius: f32, Thin: f32, Hopper: f32, Brightmut: f32, Darkmut: f32, Reddening: f32, Saturation: f32, DiskTemperatureArgument: f32, BlackbodyIntensityExponent: f32, RedShiftColorExponent: f32, RedShiftIntensityExponent: f32, PeakTemperature: f32, ShiftMax: f32, PhysicalSpinA: f32, PhysicalQ: f32, isoutgoing: bool, ThetaInShell: f32, RayMarchPhase: ptr<function, f32>, blackHoleTime: f32, renderTime: f32, settings: RadiationSettings, whitehole: bool) -> vec4<f32> {
     var CurrentResult: vec4<f32> = BaseColor;
 
@@ -306,10 +315,7 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
     var occupied = vec2f(0,TotalDist);
     var roof = MaxDiskHalfHeight;
     if (CURVED_MEDIA) {
-        let width = OuterRadius-InterRadius;
-        let rise = 0.291*width+0.184*min(10.0,width);
-        let height = Thin+max(0.0,Hopper*(InterRadius+abs(PhysicalSpinA)-3.0))+Hopper*rise;
-        roof = (max(1e-6,height)+materialCurve.axialExtent)*1.0001;
+        roof = DiskSampleRoof(InterRadius,OuterRadius,Thin,Hopper,PhysicalSpinA);
         if (!materialCurve.surfaceTail && dot(ClosestPoint,ClosestPoint)>=1.0 &&
             max(dot(StartPos,StartPos),dot(EndPos,EndPos))<=144.0) {
             let rho = sqrt(max(dot(P0,P0),dot(P1,P1)));
@@ -611,6 +617,10 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
     return CurrentResult;
 }
 
+fn JetOuterRadius(inner: f32, height: f32) -> f32 {
+    return 1.3*inner+0.25*height;
+}
+
 fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_cov: vec4<f32>, lastiP_cov: vec4<f32>, iE_obs: f32, InterRadius: f32, OuterRadius: f32, JetRedShiftIntensityExponent: f32, JetBrightmut: f32, JetReddening: f32, JetSaturation: f32, AccretionRate: f32, JetShiftMax: f32, PhysicalSpinA: f32, PhysicalQ: f32, isoutgoing: bool, RayMarchPhase: ptr<function, f32>, blackHoleTime: f32, renderTime: f32, settings: RadiationSettings) -> vec4<f32> {
     var CurrentResult: vec4<f32> = BaseColor;
     var StartPos: vec3<f32> = LastRayPos.xyz;
@@ -708,7 +718,7 @@ fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_c
             var InJet: bool = false;
 
             var Wid: f32 = abs(PosY);
-            if (Rho < 1.3 * InterRadius + 0.25 * Wid && Rho > 0.7 * InterRadius + 0.15 * Wid && PosR < 30.0 * InterRadius)
+            if (Rho < JetOuterRadius(InterRadius,Wid) && Rho > 0.7 * InterRadius + 0.15 * Wid && PosR < 30.0 * InterRadius)
             {
                 if (CURVED_MEDIA) {
                     Sample_P_cov = StreamMaterialCovector(Sample_X,RayPos-LastRayPos,TimeInterpolant,
