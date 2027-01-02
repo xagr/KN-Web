@@ -1,3 +1,4 @@
+import type { FrameProbe } from './frame-probe.ts';
 import type { Parameters } from '../physics/parameters.ts';
 
 type PassName = 'taa' | 'present';
@@ -6,6 +7,7 @@ type BloomPassName = 'bloom_atlas' | 'blur_h' | 'blur_v';
 const BLOOM_WORKGROUP_SIZE: Record<BloomPassName, number> = { bloom_atlas: 4, blur_h: 16, blur_v: 16 };
 
 export class PostProcessing {
+  probe?: FrameProbe;
   private readonly device: GPUDevice;
   private readonly layout: GPUBindGroupLayout;
   private readonly sampler: GPUSampler;
@@ -139,7 +141,7 @@ export class PostProcessing {
         entries: [{ binding: 0, resource: target.createView() }] });
       this.bloomOutputs.set(target,output);
     }
-    const pass = encoder.beginComputePass({ label: name });
+    const pass = encoder.beginComputePass({ label: name, timestampWrites: this.probe?.pass(name,name) });
     pass.setPipeline(this.bloomPipelines.get(name)!);
     pass.setBindGroup(0,this.inputGroup(source,source));
     pass.setBindGroup(1,output);
@@ -151,7 +153,7 @@ export class PostProcessing {
 
   private draw(encoder: GPUCommandEncoder, name: PassName, source: GPUTexture, auxiliary: GPUTexture,
     target: GPUTextureView): void {
-    const pass = encoder.beginRenderPass({ label: name, colorAttachments: [{ view: target,
+    const pass = encoder.beginRenderPass({ label: name, timestampWrites: this.probe?.pass(name,name), colorAttachments: [{ view: target,
       clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' }] });
     pass.setPipeline(this.pipelines.get(name)!);
     pass.setBindGroup(0,this.inputGroup(source,auxiliary));
