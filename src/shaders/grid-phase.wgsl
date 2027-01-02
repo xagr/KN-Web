@@ -46,17 +46,17 @@ fn DrawGridEvent(base: vec4f, n: vec3f, r: f32, time: f32, a: f32, q2: f32,
     if (colored) {
         color = vec3f(0,0.6,select(0.0,0.6,(tag & 1u) != 0u));
         if ((tag & 2u) != 0u) { color = vec3f(0.6,0,color.b); }
-        if (emitted < 0.0) { color = select(vec3f(0),0.6-color,MaximalExtensionEnabled()); }
     } else {
         let rr = r*r+a*a;
         let delta = rr-r+q2;
         let sigma = r*r+a*a*cosine*cosine;
         let lapse = sqrt(max(1e-9,abs(delta*sigma/(rr*rr-delta*a*a*(1.0-cosine*cosine)))));
-        let shift = 1.0/max(1e-6,abs(emitted)/lapse);
+        let shift = CameraFrequencyRatio(emitted/lapse,1e-6);
         color = KelvinToRgb(6500.0*shift)*min(1.5*pow(shift,4.0),20.0);
     }
     let alpha = intensity*select(0.5,0.8,colored);
-    return AddMaterialLayer(base,color,alpha);
+    let layer = ApplyEmissionSign(vec4f(color,alpha),emitted,MaximalExtensionEnabled());
+    return AddMaterialLayer(base,layer.rgb,layer.a);
 }
 
 // Use the same full-size pixel centers and TAA offset in both passes.
@@ -65,11 +65,7 @@ fn GridScreenRay(pixel: vec2u, scale: f32) -> TraceResult {
     let size = scale*game.resolution;
     let center = vec2f(pixel)+0.5;
     let uv = (vec2f(center.x,size.y-center.y)+scale*vec2f(camera.right.w,camera.up.w))/size;
-    let local = FragUvToDir(uv,tan(game.fovRadians*0.5),size);
-    var direction = local;
-    if (blackHole.observerMode != -1.0) {
-        direction = normalize(local.x*camera.right.xyz+local.y*camera.up.xyz-local.z*camera.forward.xyz);
-    }
+    let direction = LensDirection(uv,size);
     let ray = TraceSeparatedGrid(direction,uv);
     if (DIAGNOSTICS_ENABLED) {
         // SingleSeparated maps planned angular steps N to N / (N + 128).

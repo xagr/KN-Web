@@ -13,7 +13,7 @@ fn BackgroundSelection(status: f32, universe: i32, negativeMass: bool) -> vec2<i
     let rounded = round(status);
     var offset = 0;
     if (rounded > 3.0) { offset = i32(round((rounded-1.0)/3.0)); }
-    let index = (universe+3-offset)%3;
+    let index = (universe+3-offset%3)%3;
     let anti = (i32(rounded)%3 == 2) != negativeMass;
     return vec2<i32>(index,i32(anti));
 }

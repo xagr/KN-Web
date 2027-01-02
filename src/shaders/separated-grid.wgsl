@@ -15,7 +15,7 @@ fn GridChartShift(r: f32, o: SeparatedOrbit) -> vec2f {
 
 fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
     let mode = i32(blackHole.observerMode);
-    let ray = StartSeparated(camera.position.xyz,direction,blackHole.spin,blackHole.charge,mode,camera.velocity.xyz);
+    let ray = StartSeparated(camera.position.xyz,direction,blackHole.spin,blackHole.charge,mode);
     var result = ray.result;
     if (result.status != TRACE_STOPPED) { return result; }
     let colored = blackHole.spatialGrid == 2.0;
@@ -24,7 +24,7 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
         // original solver for these rays and prohibit phase interpolation.
         phaseCount = -1;
         return TraceGridRay(camera.position.xyz,direction,blackHole.spin,blackHole.charge,game.quality,
-            mode,camera.velocity.xyz,ObserverTetrad(),i32(blackHole.spatialGrid),blackHole.blackHoleTime);
+            mode,ObserverTetrad(),i32(blackHole.spatialGrid),blackHole.blackHoleTime);
     }
     let inner = 1.06*ray.horizon;
     let outer = select(20.0,70.0,colored);

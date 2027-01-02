@@ -10,8 +10,8 @@ import hdrShader from '../shaders/hdr.wgsl?raw';
 import postShader from '../shaders/post.wgsl?raw';
 import { PostProcessing } from './post-processing.ts';
 import { TemporalState } from './temporal.ts';
-import { advanceObserverFrame } from './observer-frame.ts';
-import { ObserverTrajectory, observerAcceleration, scrollObserverThrust, type BoostDirection } from '../physics/observer-trajectory.ts';
+import { advanceObserverFrame, lensChanged, trajectoryReadout, type TrajectoryReadout } from './observer-frame.ts';
+import { ObserverTrajectory, scrollObserverThrust, type BoostDirection, type TetradFrame } from '../physics/observer-trajectory.ts';
 import { prepassFrame } from './uniform-layout.ts';
 import fullscreenShader from '../shaders/fullscreen.wgsl?raw';
 import commonShader from '../shaders/common.wgsl?raw';
@@ -29,7 +29,7 @@ import cubemapMipShader from '../shaders/cubemap-mip.wgsl?raw';
 import { Camera, type CameraMode, type Vec3 } from '../camera/camera.ts';
 import { CameraInput } from '../camera/input.ts';
 import { diagnosticMode, type Parameters } from '../physics/parameters.ts';
-import { UniverseState } from '../physics/universe-state.ts';
+import { physicalSheet, UniverseState } from '../physics/universe-state.ts';
 import { UniformBuffers } from './buffers.ts';
 import { WEBGPU_REQUIREMENTS } from './webgpu-support.ts';
 import { FrameLoop } from './frame-loop.ts';
@@ -54,6 +54,8 @@ export interface RendererStats {
   pipeline: string;
   temporalWeight: number | null;
   observerStatus: string;
+  negativeReception: boolean;
+  trajectory?: TrajectoryReadout;
   time: number;
   position: Vec3;
   direction: Vec3;
@@ -110,6 +112,7 @@ export class Renderer {
   private postActive = false;
   private trajectory?: ObserverTrajectory;
   private suspendedTrajectory?: ObserverTrajectory;
+  private lastTetrad?: TetradFrame;
   private readonly universe = new UniverseState();
 
   constructor(
@@ -209,6 +212,9 @@ export class Renderer {
       if (!clock) this.input = new CameraInput(this.canvas, this.camera, this.callbacks.onCameraMode, () => this.parameters.scene === 'single' && this.parameters.observerMode === -1, {
         toggle: () => { if (this.parameters.scene !== 'single') return; this.parameters.observerMode = this.parameters.observerMode === -1 ? 0 : -1;this.prepareTrajectory(); },
         scroll: notches => { this.parameters.observerThrust = scrollObserverThrust(this.parameters.observerThrust,notches); },
+        bridge: () => this.crossLightCone(),
+        lens: () => this.trajectory,
+        fovDegrees: () => this.parameters.fovDegrees,
       });
       this.callbacks.onCameraMode(this.camera.mode);
 
@@ -218,7 +224,8 @@ export class Renderer {
         draw: this.frame,
         waitForGpu: () => device.queue.onSubmittedWorkDone(),
         completed: (time, updated) => {
-          if (updated || time - this.lastStatsTime >= 500) this.reportStats(time);
+          const interval = this.trajectory?.bridgeActive ? 50 : 500;
+          if (updated || time - this.lastStatsTime >= interval) this.reportStats(time);
         },
         failed: error => this.fail(error instanceof Error ? error.message : String(error)),
       });
@@ -273,6 +280,7 @@ export class Renderer {
     this.temporal.reset();
     this.trajectory = undefined;
     this.suspendedTrajectory = undefined;
+    this.lastTetrad = undefined;
     this.universe.reset();
     this.callbacks.onCameraMode(this.camera.mode);
   }
@@ -299,6 +307,11 @@ export class Renderer {
     // Select the exterior solver using the position we will actually draw.
     this.camera.setMass(p.massSolar);
     this.input?.update(this.lastFrameTime === undefined ? 0 : this.realDeltaTime);
+    // Entering G through the panel must capture the same velocity as the key,
+    // before loading a new solver clears the ordinary camera's motion history.
+    if (p.scene === 'single' && p.observerMode === -1 && !this.trajectory && !this.suspendedTrajectory) {
+      this.prepareTrajectory();
+    }
     const key = this.sceneKey();
     const needScene = key !== '' && !this.optional.has(key);
     const needSky = this.pendingSky();
@@ -376,9 +389,17 @@ export class Renderer {
     if (submitted !== false) return submitted;
   };
 
+  private observerPosition(): readonly number[] {
+    if (this.parameters.scene === 'single' && this.parameters.observerMode === -1) {
+      const t = this.trajectory ?? this.suspendedTrajectory;
+      if (t) return t.state;
+    }
+    return this.camera.position;
+  }
+
   private sceneKey(): string {
     const p = this.parameters;
-    const key = optionalKey(p,this.camera.position);
+    const key = optionalKey(p,this.observerPosition());
     if (this.failedSeparated.has(key) || this.missingAntiverse()) {
       return hamiltonKey(p);
     }
@@ -409,9 +430,9 @@ export class Renderer {
   retrySolver(): void {
     if (this.disposed || this.sceneLoading || !this.solverWarning) return;
     const p = this.parameters;
-    const key = optionalKey(p,this.camera.position);
+    const key = optionalKey(p,this.observerPosition());
     const failed = this.failedSeparated.delete(key);
-    if (needsAntiverse(p,this.camera.position)) this.antiverseFailed = false;
+    if (needsAntiverse(p,this.observerPosition())) this.antiverseFailed = false;
     const scene = this.optional.get(key);
     // A failed encoder may still have a cached, unusable pipeline. Rebuild
     // only that variant on explicit retry, including the compute specialization.
@@ -444,13 +465,13 @@ export class Renderer {
 
   private missingAntiverse(): boolean {
     return this.antiverseFailed && !this.background!.antiverseReady &&
-      needsAntiverse(this.parameters,this.camera.position);
+      needsAntiverse(this.parameters,this.observerPosition());
   }
 
   private pendingSky(): 'extended' | 'anti' | undefined {
     const p = this.parameters;
     if (p.scene === 'single' && p.maximalExtension && !this.background!.extensionReady) return 'extended';
-    if (!this.antiverseFailed && !this.background!.antiverseReady && needsAntiverse(p,this.camera.position)
+    if (!this.antiverseFailed && !this.background!.antiverseReady && needsAntiverse(p,this.observerPosition())
         && this.sceneKey().startsWith('separated')) return 'anti';
   }
 
@@ -495,11 +516,24 @@ export class Renderer {
     this.scene!.resize(...half);
     this.postActive = this.parameters.postProcessing && (this.parameters.debugView === 3 || this.parameters.debugView === 4 || this.parameters.debugView === 5);
     this.prepareTrajectory();
-    if (this.trajectory) this.trajectory.acceleration = observerAcceleration(this.input?.thrustAxes() ?? [0,0,0],this.camera.basis(),this.parameters.observerThrust);
-    this.temporalFrame = advanceObserverFrame(this.temporal,this.camera.basis(),this.parameters,
-      this.realDeltaTime,this.postActive && this.parameters.taa,this.trajectory);
-    if (this.parameters.scene === 'single') this.universe.update(this.trajectory?.state ?? this.camera.position,this.parameters,this.trajectory?.sign);
-    this.updateUniforms();
+    const basis = this.camera.basis();
+    const t = this.trajectory;
+    if (t) t.acceleration = t.thrust(this.input?.thrustAxes() ?? [0,0,0],basis,this.parameters.observerThrust);
+    const bridging = t?.bridgeActive;
+    this.temporalFrame = advanceObserverFrame(this.temporal,basis,this.parameters,
+      this.realDeltaTime,this.postActive && this.parameters.taa,t);
+    if (bridging && !t?.bridgeActive) this.lastStatsTime = -Infinity;
+    if (this.parameters.scene === 'single') {
+      const { universeSign, universeIndex } = this.parameters;
+      this.universe.update(t?.state ?? basis.position,this.parameters,t?.sign,t?.universeOffset);
+      if (universeSign !== this.parameters.universeSign || universeIndex !== this.parameters.universeIndex) {
+        this.temporalFrame.weight = 1;
+      }
+    }
+    // The observer may just have crossed into a region needing a new sky.
+    // Hold the previous image until the next frame's normal loader resolves it.
+    if (t && pipeline.startsWith('separated') && this.pendingSky()) return false;
+    this.updateUniforms(pipeline);
     // Keep uploads and submission synchronous and ordered on the same queue:
     // frame N reads its uniforms/history before frame N+1 overwrites them.
     this.uniforms!.upload();
@@ -553,6 +587,17 @@ export class Renderer {
   private reportStats(time: number): void {
     this.lastStatsTime = time;
     const basis = this.camera.basis();
+    const t = this.trajectory;
+    const data = this.uniforms?.data;
+    const sheet = data?.sheetCoefficient ?? 0;
+    // At the centre the 3D lens receives -c * scale. The G lens uses
+    // view[0].x = -c, so its projection onto the actual U is +c * scale.
+    const negativeReception = Boolean(data?.spacelike && data.opticalScale > 0 && (t ? sheet < 0 : sheet > 0));
+    const type = !data ? '—' : data.opticalScale === 0 ? '类光极限' : data.spacelike
+      ? sheet === 0 ? '类空 · 零能接缝' : '类空 · 分片 ' + (sheet < 0 ? '−' : '+')
+      : t?.isPastDirected ? '类时 · 朝向过去' : '类时 · 朝向未来';
+    const ray = t?.lookRay(basis);
+    const length = ray && Math.hypot(ray[0],ray[1],ray[2]);
     this.callbacks.onStats({
       width: this.canvas.width, height: this.canvas.height,
       prepassWidth: this.halfSize[0], prepassHeight: this.halfSize[1], prepassEnabled: this.usePrepass,
@@ -562,27 +607,65 @@ export class Renderer {
       integrator: this.submittedPipeline === 'auxiliary' ? '—'
         : this.submittedPipeline.startsWith('separated') ? '分离变量' : '哈密顿 + RK4',
       temporalWeight: this.postActive && this.parameters.taa ? this.temporalFrame.weight : null,
-      observerStatus: this.trajectory ? (this.trajectory.stopped ? '四维轨迹已到当前可追踪范围边界；重置相机可重新出发。'
-        : `四维轨迹${this.parameters.timeRate === 0 ? '已暂停' : '运行中'} · 固有时间 ${this.trajectory.properTime.toFixed(3)} Rs/c`) : '',
-      time: this.elapsedTime, position: this.trajectory ? this.trajectory.state.slice(0,3) as Vec3 : basis.position, direction: basis.forward,
+      observerStatus: this.parameters.scene === 'single' ? (t ? '四维轨迹 · ' + type : type) : '—',
+      negativeReception,
+      trajectory: t && trajectoryReadout(t,this.parameters),
+      time: this.elapsedTime, position: t ? t.state.slice(0,3) as Vec3 : basis.position,
+      direction: ray && length ? [ray[0]/length,ray[1]/length,ray[2]/length] : basis.forward,
     });
   }
 
-  private updateUniforms(): void {
+  private updateUniforms(pipeline?: string): void {
     const camera = this.camera.basis();
     const frame = { width: this.canvas.width, height: this.canvas.height, prepass: this.usePrepass,
+      separated: (pipeline ?? this.submittedPipeline).startsWith('separated'),
       cameraVelocity: this.temporal.cameraVelocity(),
       tetrad: this.trajectory?.frame(camera),
       time: this.elapsedTime, simulationTime: this.simulationTime, deltaTime: this.deltaTime, jitter: this.temporalFrame.jitter, postProcessing: this.postActive };
-    this.uniforms!.data.update(frame, this.parameters, camera);
-    this.prepassUniforms!.data.update(prepassFrame(frame), this.parameters, camera);
+    const data = this.uniforms!.data;
+    const wasSpace = data.spacelike;
+    const previousSheet = Math.sign(data.sheetCoefficient);
+    data.update(frame, this.parameters, camera);
+    this.prepassUniforms!.data.copyForPrepass(data, prepassFrame(frame));
+    if (pipeline) {
+      if (wasSpace !== data.spacelike || (data.spacelike && previousSheet !== Math.sign(data.sheetCoefficient)) ||
+          lensChanged(this.lastTetrad,frame.tetrad)) this.temporalFrame.weight = 1;
+      this.lastTetrad = frame.tetrad;
+    }
   }
 
   boostObserver(direction: BoostDirection): boolean {
     if (this.disposed || this.parameters.scene !== 'single' || this.parameters.observerMode !== -1) return false;
     this.prepareTrajectory();
     const p = this.parameters;
-    return this.trajectory!.boost(p.boostRapidity,direction,this.camera.basis(),p.spin*.5,p.charge*.5);
+    const ok = this.trajectory!.boost(p.boostRapidity,direction,this.camera.basis(),p.spin*.5,p.charge*.5);
+    if (ok) this.lastTetrad = undefined; // A paused boost can change only the body.
+    this.lastStatsTime = -Infinity;
+    return ok;
+  }
+
+  crossLightCone(): boolean {
+    const p = this.parameters;
+    if (this.disposed || p.scene !== 'single' || p.observerMode !== -1) return false;
+    this.prepareTrajectory();
+    const started = this.trajectory!.startCausalBridge(p.spin*.5,p.charge*.5,this.camera.basis());
+    if (started) this.camera.cancelMotion();
+    this.lastStatsTime = -Infinity;
+    return started;
+  }
+
+  setSpacelikeView(mode: 0 | 1): boolean {
+    const t = this.trajectory;
+    if (this.disposed || !t?.usesSpacelikeView || t.bridgeActive) return false;
+    this.lastStatsTime = -Infinity;
+    return t.setSpacelikeMode(mode);
+  }
+
+  resetSpacelikeView(opposite: boolean): void {
+    const t = this.trajectory;
+    if (this.disposed || !t?.usesSpacelikeView || t.bridgeActive) return;
+    t.resetSpacelikeView(opposite ? -t.spacelikeChart : t.spacelikeChart);
+    this.lastStatsTime = -Infinity;
   }
 
   private prepareTrajectory(): void {
@@ -590,31 +673,32 @@ export class Renderer {
     if (p.scene !== 'single' || p.observerMode !== -1) {
       if (this.trajectory) {
         this.trajectory = undefined;
+        this.lastStatsTime = -Infinity;
         this.callbacks.onCameraMode(this.camera.mode);
       }
       return;
     }
+    const sheet = physicalSheet(p);
     if (this.trajectory) {
-      this.trajectory.setCharges(p.spin*.5,p.charge*.5,p.magneticCharge*.5,p.imaginaryCharge);
       if (this.trajectory.extensionEnabled !== p.maximalExtension) this.trajectory.stopped = false;
       if (!p.maximalExtension && this.trajectory.sign < 0) {
         const position = this.trajectory.state.slice(0,3) as Vec3;
         this.trajectory.initialize(position,[0,0,0],p.spin*.5,p.charge*.5,1,p.magneticCharge*.5,p.imaginaryCharge);
-      } else if (p.maximalExtension && this.trajectory.sign !== p.universeSign) {
-        this.trajectory.sign = p.universeSign;
-        this.trajectory.stopped = false;
-        this.trajectory.orthonormalize(p.spin*.5,p.charge*.5);
+      } else {
+        if (this.trajectory.sign !== sheet) this.trajectory.stopped = false;
+        this.trajectory.setMetric(p.spin*.5,p.charge*.5,p.magneticCharge*.5,p.imaginaryCharge,sheet);
       }
-      this.trajectory.extensionEnabled = p.maximalExtension;
-    }
-    if (!this.trajectory) {
+    } else {
       this.trajectory = new ObserverTrajectory();
+      this.lastStatsTime = -Infinity;
       const velocity: Vec3 = p.manualVelocity ? [p.velocityX,p.velocityY,p.velocityZ] : this.temporal.cameraVelocity();
       this.trajectory.initialize(this.camera.position,velocity,p.spin*.5,p.charge*.5,
-        p.maximalExtension ? p.universeSign : 1,p.magneticCharge*.5,p.imaginaryCharge);
-      this.trajectory.extensionEnabled = p.maximalExtension;
+        sheet,p.magneticCharge*.5,p.imaginaryCharge);
       this.camera.enterObserverMode();
+      if (this.trajectory.usesSpacelikeView) this.camera.cancelMotion();
       this.callbacks.onCameraMode(this.camera.mode);
     }
+    this.trajectory.bridgeBand = p.bridgeBand;
+    this.trajectory.extensionEnabled = p.maximalExtension;
   }
 }

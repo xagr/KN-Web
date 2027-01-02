@@ -1,6 +1,10 @@
 // Signed-r transport from NPGS SingleSeparated.glsl. Positive Mino velocity
 // points towards the camera. The tracing direction points into its past.
 fn TransportP(r: f32, o: TransportOrbit) -> f32 {
+    let u = r-0.5;
+    if (o.a*o.a+o.q2==0.25 && abs(u)<=0.25) {
+        return fma(o.e*u,1.0+u,o.halfP);
+    }
     // P = E r² − a (L−aE). Use the same zero for segment cuts and chart selection.
     return fma(o.e,r*r,-o.a*o.shiftedL);
 }
@@ -27,11 +31,45 @@ fn TransportRoot(cameraR: f32, forbidden: f32, o: TransportOrbit) -> f32 {
 
 struct TransportInterval {
     lower: f32, upper: f32, center: f32, width: f32,
+    offsets: vec2f, // exact extremal roots relative to r = 1/2
 };
+
+// With Δ = (r−1/2)² the two factors of R are quadratic in u = r−1/2.
+// A pair of roots can be closer than one ulp of the KS camera radius.
+fn ExtremalOffsets(o: TransportOrbit, factor: f32) -> vec2f {
+    let b = o.e+factor*sqrt(max(0.0,o.k));
+    let d = fma(b,b,-4.0*o.e*o.halfP);
+    if (d<0.0) { return vec2f(1e30); }
+    if (o.e==0.0) {
+        if (b==0.0) { return vec2f(1e30); }
+        return vec2f(-o.halfP/b,1e30);
+    }
+    let q = -0.5*(b+select(-1.0,1.0,b>=0.0)*sqrt(d));
+    if (q==0.0) { return vec2f(0); }
+    return vec2f(q/o.e,o.halfP/q);
+}
+
+fn ExtremalBounds(r: f32, o: TransportOrbit) -> TransportInterval {
+    let roots = vec4f(ExtremalOffsets(o,-1.0),ExtremalOffsets(o,1.0));
+    var offsets = vec2f(-1e30,1e30);
+    for (var i=0; i<4; i++) {
+        let u = roots[i];
+        let root = 0.5+u;
+        if (abs(root)>100.0) { continue; }
+        let p = fma(o.e*u,1.0+u,o.halfP);
+        let slope = fma(4.0*o.e*root,p,-2.0*u*o.k);
+        if (root<r || (root==r && slope>=0.0)) { offsets.x = max(offsets.x,u); }
+        if (root>r || (root==r && slope<=0.0)) { offsets.y = min(offsets.y,u); }
+    }
+    let edge = SeparatedBoundary();
+    let bounds = ExtendFarBounds(r,o,clamp(vec2f(0.5)+offsets,vec2f(-edge),vec2f(edge)));
+    return TransportInterval(bounds.x,bounds.y,0,0,offsets);
+}
 
 // R' is a depressed cubic. Locate the forbidden extrema on either side
 // before refining roots, so an allowed island cannot be skipped.
 fn TransportBounds(r: f32, o: TransportOrbit) -> TransportInterval {
+    if (o.a*o.a+o.q2==0.25) { return ExtremalBounds(r,o); }
     let e2 = o.e*o.e;
     var points = array<f32,5>(-100.0,100.0,r,r,r);
     var count = 2;
@@ -56,7 +94,7 @@ fn TransportBounds(r: f32, o: TransportOrbit) -> TransportInterval {
             count += 3;
         }
     }
-    var bounds = TransportInterval(-SeparatedBoundary(),SeparatedBoundary(),0,0);
+    var bounds = TransportInterval(-SeparatedBoundary(),SeparatedBoundary(),0,0,vec2f(0));
     var lower = -1e30;
     var upper = 1e30;
     for (var i=0; i<count; i++) {
@@ -116,17 +154,23 @@ fn TransportShift(r: f32, atRoot: bool, o: TransportOrbit) -> vec2f {
 }
 
 struct TransportMap {
-    root: f32, side: f32, slope: f32, scale: f32, center: f32,
+    root: f32, side: f32, slope: f32, scale: f32, center: f32, rootP: f32,
 };
 
 // Rooted segments use r = root + side * scale * sinh²(t). A second
 // map resolves the narrow positive minimum of a near-critical orbit.
-fn TransportMapFor(root: f32, side: f32, center: f32, width: f32, o: TransportOrbit) -> TransportMap {
-    if (side == 0.0) { return TransportMap(0,0,0,width,center); }
-    let slope = side*TransportPotential(root,o).y;
+fn TransportMapFor(root: f32, side: f32, center: f32, width: f32, o: TransportOrbit, offsets: vec2f) -> TransportMap {
+    if (side == 0.0) { return TransportMap(0,0,0,width,center,0); }
+    var slope = side*TransportPotential(root,o).y;
+    var p = TransportP(root,o);
+    if (o.a*o.a+o.q2==0.25 && abs(root)<=100.0) {
+        let u = select(offsets.y,offsets.x,side>0.0);
+        p = fma(o.e*u,1.0+u,o.halfP);
+        slope = side*fma(4.0*o.e*root,p,-2.0*u*o.k);
+    }
     let curvature = abs(6.0*o.e*o.e*root*root+o.b);
     let scale = slope/max(1e-20,max(curvature,o.e*o.e));
-    return TransportMap(root,side,slope,scale,0);
+    return TransportMap(root,side,slope,scale,0,p);
 }
 
 fn TransportParameter(r: f32, m: TransportMap) -> f32 {
@@ -193,7 +237,7 @@ fn TransportSegment(ra: f32, rb: f32, branch: f32, far: bool, m: TransportMap,
     let panels = i32(ceil(request));
     let h = (end-start)/f32(panels);
     let rt = m.root;
-    let p0 = TransportP(rt,o);
+    let p0 = m.rootP;
     let e2 = o.e*o.e;
     // In the rotating frame integrate d(phase)/dγ + L. Combine L−aE
     // before quadrature instead of subtracting two large accumulated angles.
@@ -366,11 +410,26 @@ fn TransportDisk(base: vec4f, n: vec3f, a: f32, energy: f32, tag: u32, colored: 
     if (intensity <= 0.01) { return base; }
     var color = vec3f(1.5);
     if (!colored) {
-        let shift = 1.0/max(1e-6,abs(energy));
+        let shift = CameraFrequencyRatio(energy,1e-6);
         color = KelvinToRgb(6500.0*shift)*min(2.0*pow(shift,4.0),30.0);
     }
     let alpha = intensity*select(0.5,0.8,colored);
-    return AddMaterialLayer(base,color,alpha);
+    let layer = ApplyEmissionSign(vec4f(color,alpha),energy,MaximalExtensionEnabled());
+    return AddMaterialLayer(base,layer.rgb,layer.a);
+}
+
+// For large transported axes use the same body coefficients for W, dr and
+// -p_t. Reconstructing them by subtracting large f32 KS components loses
+// the transverse momentum near the horizon.
+fn SeededCameraRay(x: vec3f, a: f32, r: f32, angular: vec4f, dr: f32) -> SeparatedInitial {
+    let radius = sqrt(r*r+a*a);
+    let n = normalize(vec3f(x.x/radius,x.y/r,x.z/radius));
+    let w = angular.xyz-dot(n,angular.xyz)*n;
+    let j = cross(n,w);
+    let ae = a*angular.w;
+    let carter = dot(j.xz,j.xz)-ae*ae*n.y*n.y;
+    let shifted = j.y-ae;
+    return SeparatedInitial(r,n,w,j.y,carter,carter+shifted*shifted,dr,shifted);
 }
 
 fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
@@ -392,63 +451,52 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
     var outgoing = mode == -1 && camera.velocity.w > 0.5;
     var x = camera.position.xyz;
     var integral = vec3f(0);
-    var offset = select(0,1,extended && !naked && KerrSchildRadius(x,a,sheet)<inner);
-    if (length(x) > SeparatedBoundary()) {
-        var world = direction;
-        if (mode == -1) {
-            world = -normalize((camera.observerU+direction.x*camera.observerE1+
-                         direction.y*camera.observerE2+direction.z*camera.observerE3).xyz);
-        }
-        let b = dot(x,world);
-        let closest = x-b*world;
-        let d = (SeparatedBoundary()-1.0)*(SeparatedBoundary()-1.0)-dot(closest,closest);
-        if (b >= 0.0 || d < 0.0) {
-            result.direction = world;
-            result.status = TRACE_ESCAPED;
-            return FinalizeExtended(result,sheet,offset,naked).ray;
-        }
-        integral.z = b+sqrt(d);
-        x = closest-sqrt(d)*world;
-    }
-    let cameraR = KerrSchildRadius(x,a,sheet);
-    // r=0 ends the positive sheet. A small positive r near the disk is
-    // still regular off the ring; do not paint a screen of diagnostic pixels.
+    let seeded = mode == -1 && abs(camera.projection.w)==3.0;
+    let rawR = KerrSchildRadius(x,a,sheet);
+    let extremalSeed = seeded && gap==0.0 && abs(rawR-0.5)<=0.25;
+    let cameraR = select(rawR,0.5+camera.weights.w,extremalSeed);
+    var offset = select(0,1,extended && !naked && cameraR<inner);
     if (cameraR==0.0 && !extended) { return result; }
     if (cameraR==0.0 || !SeparatedFinite(vec4f(x,cameraR))) { return InvalidSeparatedRay(); }
     let fade = RadialFade(abs(cameraR)).x;
+    let geo = ComputeGeometryScalars(x,a,q,fade,sheet,outgoing);
+    var angular = vec4f(0);
+    var dr = 0.0;
     var p: vec4f;
     if (mode == -1) {
-        p = GetTetradMomentum(direction,vec4f(x,0),a,q,fade,sheet,outgoing,outgoing,
-                             camera.observerU,camera.observerE1,camera.observerE2,camera.observerE3);
-    } else {
-        // NPGS GetFreeFallVelocity uses a static frame when f<=0.
-        // The infall formula has no real radial speed on this side.
-        let localMode = select(mode,0,mode==1 && (cameraR<=q2 || fade==0.0));
-        p = GetObserverMomentum(direction,vec4f(x,0),a,q,fade,sheet,false,localMode,camera.velocity.xyz);
-        if (extended && all(p==vec4f(114514))) {
-            outgoing = true;
-            p = GetObserverMomentum(direction,vec4f(x,0),a,q,fade,sheet,true,localMode,camera.velocity.xyz);
+        let coeff = CausalCameraRay(direction);
+        p = GetTetradMomentum(coeff,geo,CameraTetrad());
+        if (seeded) {
+            angular = camera.rayFrame*coeff;
+            dr = dot(camera.radialFrame,coeff);
+            p.w = -angular.w;
         }
+    } else {
+        p = GetObserverMomentum(direction,x,geo,mode);
     }
     if (!SeparatedFinite(p)) { return InvalidSeparatedRay(); }
-    let geo = ComputeGeometryScalars(x,a,q,fade,sheet,outgoing);
-    if (all(p==vec4f(114514)) || (mode==0 && geo.f >= 1.0)) {
+    if (debug==2 || ReceiverEnergy==0.0) {
         result.status = TRACE_OPAQUE;
         result.accumulated.a = select(1.0,0.0,CURVED_MEDIA);
+        if (debug==2) {
+            result.accumulated = vec4f(DebugInitialMomentum(p,geo,direction,mode),0);
+        }
         return result;
     }
-    if (debug==2) {
-        // NPGS SingleMomentumDiagnostic uses the local observer energy, not -p_t.
-        // Camera rays are emitted with unit energy in the observer's frame.
-        let error = abs(dot(p,RaiseIndex(p,geo)))/max(dot(p,p),1e-20);
-        let energy = select(1.0,-dot(p,camera.observerU),mode == -1);
-        result.accumulated = vec4f(f32(error < 1e-4),f32(energy < 0.0),min(1.0,abs(energy)),0);
-        result.status = TRACE_OPAQUE;
-        return result;
+    if (length(x)>SeparatedBoundary()) {
+        let entry = EnterCameraRay(x,p,geo,SeparatedBoundary());
+        if (entry.escaped) {
+            result.direction = entry.direction;
+            result.energy = -p.w;
+            result.status = TRACE_ESCAPED;
+            return FinalizeExtended(result,sheet,offset,naked).ray;
+        }
+        integral.z = entry.event.w;
+        x = entry.event.xyz;
     }
     // Same pre-projection as NPGS RestoreCameraConstants for transported tetrads.
     let extremality = 4.0*(a*a+q2);
-    if (mode == -1 && abs(a)>=0.25 && extremality>=0.98 && extremality<=1.0 &&
+    if (mode == -1 && !seeded && geo.f <= 1.0 && abs(a)>=0.25 && extremality>=0.98 && extremality<=1.0 &&
         cameraR>0.25 && cameraR<0.9) {
         let lp = dot(geo.l_up.xyz,p.xyz);
         let p2 = dot(p.xyz,p.xyz);
@@ -467,15 +515,25 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
     let magnitude = max(max(abs(p.x),abs(p.y)),max(abs(p.z),abs(p.w)));
     var unit = 1.0;
     if (magnitude > 65536.0) { unit = bitcast<f32>(bitcast<u32>(magnitude) & 0x7f800000u); }
-    let initial = InitializeSeparatedRay(x,p/unit,a,q2,sheet,outgoing);
+    var initial: SeparatedInitial;
+    if (seeded) { initial = SeededCameraRay(x,a,cameraR,angular/unit,dr/unit); }
+    else { initial = InitializeSeparatedRay(x,p/unit,a,q2,sheet,outgoing); }
     let r0 = initial.r;
     let n0 = initial.n;
     let w0 = initial.w;
     let e = result.energy/unit;
     let ae = a*e;
     let k = initial.k;
-    let o = PhysicalOrbit(initial,a,q2,e);
+    var o = PhysicalOrbit(initial,a,q2,e);
     let v = (r0*r0+a*a*n0.y*n0.y)*initial.dr;
+    if (extremalSeed) {
+        // P(1/2) must use the same unrounded offset as the camera seed.
+        // P² = v² + ΔK, with the sign fixed by the ingoing/outgoing chart.
+        let u = camera.weights.w;
+        let signedP = fma(u*u,dot(geo.l_up,p)/unit,select(-v,v,outgoing));
+        let absP = sqrt(fma(u*u,max(0.0,k),v*v));
+        o.halfP = fma(-e*u,1.0+u,select(absP,-absP,signedP<0.0));
+    }
     if (!SeparatedFinite(vec4f(o.b,o.c,k,v))) { return InvalidSeparatedRay(); }
     var dir = select(1.0,-1.0,v>0.0);
     if (v==0.0) {
@@ -511,7 +569,9 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
     // events. Skip integrating a segment whose endpoint cannot be read.
     if (!grid && !content && debug==0 && !extended && stop>=0.0 && (hasUpper || (dir<0.0 && lower<=stop))) { return result; }
     var zero = 0.0;
-    if (e != 0.0) { zero = sqrt(max(0.0,a*o.shiftedL/e)); }
+    if (e != 0.0) {
+        zero = sqrt(max(0.0,select(a*o.shiftedL/e,0.25-o.halfP/e,extremalSeed)));
+    }
     // Tag bit 0 marks wide shells, bit 1 selects the red/magenta palette.
     let shells = array<f32,6>(1.06*outer,select(20.0,70.0,colored),0.94*inner,
                               select(-3.0,-70.0,colored),0.0,-10.0);
@@ -571,7 +631,7 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
             if (r*next<0.0) { next = 0.0; terminate = false; }
             let surface = stream.surface;
             if (surface!=0.0 && dir*(surface-r)>0.0 && dir*(surface-next)<=0.0 &&
-                MediaUniverse(offset) && (extended || TransportP(surface,o)>=0.0)) {
+                MediaUniverse(offset)) {
                 next = surface;
                 terminate = true;
             }
@@ -608,7 +668,7 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
                 center = bounds.center;
                 width = bounds.width;
             }
-            let mapping = TransportMapFor(root,side,center,width,o);
+            let mapping = TransportMapFor(root,side,center,width,o,bounds.offsets);
             let volume = CURVED_MEDIA && debug!=3 && MediaUniverse(offset) &&
                          min(r,next)<stream.range.y && max(r,next)>stream.range.x;
             var color = result.accumulated;
@@ -620,7 +680,7 @@ fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
             if (!SeparatedFinite(vec4f(integral,0))) { return InvalidSeparatedRay(); }
         }
         let surfaceHit = content && terminate && next==stream.surface && stream.surface!=0.0 &&
-                           MediaUniverse(offset) && (extended || TransportP(next,o)>=0.0);
+                           MediaUniverse(offset);
         if (extended && !naked && dir<0.0 && r>inner && next<=inner) { offset++; }
         r = next;
         let escape = abs(r)==SeparatedBoundary();

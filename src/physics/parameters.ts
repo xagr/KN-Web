@@ -47,6 +47,7 @@ export interface Parameters {
   spatialGrid: -1 | 0 | 1 | 2;
   observerMode: -1 | 0 | 1 | 2 | 3;
   observerThrust: number;
+  bridgeBand: number;
   observerCharge: number;
   boostRapidity: number;
   manualVelocity: boolean;
@@ -103,7 +104,7 @@ export const DEFAULT_PARAMETERS: Readonly<Parameters> = Object.freeze({
   jetRedshiftIntensityExponent: 4, jetBrightness: 1, jetSaturation: 0, jetShiftMax: 3,
   nativeDebug: 0, spatialGrid: 0,
   observerMode: 0, manualVelocity: false, velocityX: 0, velocityY: 0, velocityZ: 0,
-  observerThrust: 1.5, observerCharge: 0, boostRapidity: 0,
+  observerThrust: 1.5, bridgeBand: 0.01, observerCharge: 0, boostRapidity: 0,
   frequencyShift: true, backShiftMax: 1.5, backgroundBrightness: 2,
   postProcessing: true, taa: true, timeRate: 1, bloom: true,
   exposure: 0, gamma: 2.2, bloomStrength: 0.08,
@@ -133,7 +134,7 @@ export const PARAMETER_LIMITS = {
   photonRingBoost: [0, 10], photonRingTemperatureBoost: [0, 10], boostRotation: [-Infinity, Infinity],
   jetRedshiftIntensityExponent: [0, Infinity], jetBrightness: [0, Infinity],
   jetSaturation: [0, Infinity], jetShiftMax: [0, Infinity],
-  observerCharge: [-2, 2],
+  observerCharge: [-2, 2], bridgeBand: [0.001, 0.05],
   velocityX: [-Infinity, Infinity], velocityY: [-Infinity, Infinity], velocityZ: [-Infinity, Infinity],
   backShiftMax: [1, 10000],
   backgroundBrightness: [0, Infinity],

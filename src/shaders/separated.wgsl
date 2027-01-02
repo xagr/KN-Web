@@ -341,32 +341,30 @@ struct SeparatedStart {
 };
 
 fn StartSeparated(origin: vec3f, direction: vec3f, spin: f32, charge: f32,
-                  mode: i32, velocity: vec3f) -> SeparatedStart {
+                  mode: i32) -> SeparatedStart {
     var start: SeparatedStart;
     var result = TraceResult(vec3f(0),TRACE_STOPPED,0u,0.0,vec4f(0),1.0);
     let a = spin*CONST_M;
     let q = charge*CONST_M;
     let q2 = MetricQ2(q);
     var x = origin;
-    if (length(origin) > TRACE_BOUNDARY) {
-        let b = dot(origin,direction);
-        let closest = origin-b*direction;
-        let d = (TRACE_BOUNDARY-1.0)*(TRACE_BOUNDARY-1.0)-dot(closest,closest);
-        if (b >= 0.0 || d < 0.0) {
-            start.result = TraceResult(direction,TRACE_ESCAPED,0u,0.0,vec4f(0),1.0);
-            return start;
-        }
-        start.time = b+sqrt(d);
-        x = closest-sqrt(d)*direction;
-    }
     let fade = RadialFade(KerrSchildRadius(x,a,1.0)).x;
     let geo = ComputeGeometryScalars(x,a,q,fade,1.0,false);
-    let p = GetObserverMomentum(direction,vec4f(x,0),a,q,fade,1.0,false,mode,velocity);
-    if (all(p == vec4f(114514.0)) || (mode == 0 && geo.f >= 1.0)) {
+    let p = GetObserverMomentum(direction,x,geo,mode);
+    if (ReceiverEnergy == 0.0) {
         result.status = TRACE_OPAQUE;
         result.accumulated.a = 1.0;
         start.result = result;
         return start;
+    }
+    if (length(origin) > TRACE_BOUNDARY) {
+        let entry = EnterCameraRay(origin,p,geo,TRACE_BOUNDARY);
+        if (entry.escaped) {
+            start.result = TraceResult(entry.direction,TRACE_ESCAPED,0u,0.0,vec4f(0),-p.w);
+            return start;
+        }
+        start.time = entry.event.w;
+        x = entry.event.xyz;
     }
     result.energy = -p.w;
     start.result = result;
@@ -440,12 +438,8 @@ fn FinishSeparated(ray: SeparatedStart, quality: f32) -> TraceResult {
     return result;
 }
 
-fn TraceSeparated(origin: vec3f, direction: vec3f, spin: f32, charge: f32,
-                  quality: f32, mode: i32, velocity: vec3f) -> TraceResult {
-    return FinishSeparated(StartSeparated(origin,direction,spin,charge,mode,velocity),quality);
-}
-
 fn TraceScreen(uv: vec2f) -> TraceResult {
-    return TraceSeparated(camera.position.xyz,ScreenDirection(uv),blackHole.spin,blackHole.charge,
-                          game.quality,i32(blackHole.observerMode),camera.velocity.xyz);
+    let direction = LensDirection(uv+vec2f(camera.right.w,camera.up.w)/game.resolution,game.resolution);
+    let ray = StartSeparated(camera.position.xyz,direction,blackHole.spin,blackHole.charge,i32(blackHole.observerMode));
+    return FinishSeparated(ray,game.quality);
 }

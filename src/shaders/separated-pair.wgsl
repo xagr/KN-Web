@@ -165,7 +165,7 @@ fn InitializeSeparatedRay(X: vec3f, P: vec4f, af: f32, qf: f32, side: f32, outgo
 }
 
 struct TransportOrbit {
-    a: f32, q2: f32, e: f32, l: f32, k: f32, b: f32, c: f32, shiftedL: f32,
+    a: f32, q2: f32, e: f32, l: f32, k: f32, b: f32, c: f32, shiftedL: f32, halfP: f32,
 };
 
 fn PhysicalOrbit(initial: SeparatedInitial, a: f32, q2: f32, e: f32) -> TransportOrbit {
@@ -173,11 +173,8 @@ fn PhysicalOrbit(initial: SeparatedInitial, a: f32, q2: f32, e: f32) -> Transpor
     // Retain the compensated difference all the way to the radial solver.
     // L and aE may round to the same f32 near the ring.
     return TransportOrbit(a,q2,e,initial.l,initial.k,-2.0*ae*initial.shiftedL-initial.k,
-                          -(a*a*initial.carter+q2*initial.k),initial.shiftedL);
-}
-
-fn RadialHalfP(o: TransportOrbit) -> f32 {
-    return fma(o.a, fma(o.a, o.e, -o.l), 0.25 * o.e);
+                          -(a*a*initial.carter+q2*initial.k),initial.shiftedL,
+                          fma(a,fma(a,e,-initial.l),0.25*e));
 }
 
 fn NearRayPotential(r: f32, o: TransportOrbit) -> f32 {
@@ -194,7 +191,7 @@ fn NearRayPotential(r: f32, o: TransportOrbit) -> f32 {
         let delta = PairAdd(PairAdd(rr, aa), PairAdd(vec2f(o.q2, 0), vec2f(-r, 0)));
         return PairAdd(PairMul(radialP, radialP), -PairMul(delta, vec2f(o.k, 0))).x;
     }
-    let p = fma(o.e * u, 1.0 + u, RadialHalfP(o));
+    let p = fma(o.e * u, 1.0 + u, o.halfP);
     let delta = fma(u, u, fma(o.a, o.a, o.q2 - 0.25));
     return fma(-delta, o.k, p * p);
 }

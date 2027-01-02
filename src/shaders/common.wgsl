@@ -25,7 +25,7 @@ struct BlackHoleArgs {
 };
 
 struct CameraArgs {
-    position: vec4<f32>,         // Rs, w unused
+    position: vec4<f32>,         // Rs, w is KS time for a transported camera
     forward: vec4<f32>,
     right: vec4<f32>,            // w: TAA jitter x in pixels
     up: vec4<f32>,               // w: TAA jitter y in pixels
@@ -34,6 +34,13 @@ struct CameraArgs {
     observerE1: vec4<f32>,
     observerE2: vec4<f32>,
     observerE3: vec4<f32>,
+    view: mat4x4f,              // lens columns in the transported body
+    projection: vec4f,          // hyperbolic, sheet/time, optical scale, signed seed mode
+    boostAxis: vec4f,
+    rayFrame: mat4x4f,          // angular tangent W and conserved energy
+    radialFrame: vec4f,         // dr/dλ in the same body basis
+    lensAxis: vec4f,            // 3D longitudinal axis, static flag
+    weights: vec4f,             // null weights +/−, physical F − faded F, r − 1/2
 };
 
 @group(0) @binding(0) var<uniform> game: GameArgs;
@@ -60,4 +67,8 @@ override MAXIMAL_EXTENSION_MODE: i32 = -1;
 fn MaximalExtensionEnabled() -> bool {
     if (MAXIMAL_EXTENSION_MODE == 0) { return false; }
     return blackHole.extension.x > 0.5;
+}
+
+fn SpacelikeCamera() -> bool {
+    return camera.projection.x > 0.5;
 }

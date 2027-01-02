@@ -12,6 +12,7 @@ const prepassResolution = document.querySelector<HTMLElement>('#prepass-resoluti
 const resolution = document.querySelector<HTMLElement>('#resolution')!;
 const taaWeight = document.querySelector<HTMLElement>('#taa-weight')!;
 const observerStatus = document.querySelector<HTMLElement>('#observer-status')!;
+const receptionHint = document.querySelector<HTMLElement>('#reception-hint')!;
 const integrator = document.querySelector<HTMLElement>('#integrator')!;
 const fps = document.querySelector<HTMLElement>('#fps')!;
 const solverWarning = document.querySelector<HTMLElement>('#solver-warning')!;
@@ -29,7 +30,13 @@ const inputHelp = document.querySelector<HTMLElement>('#input-help')!;
 document.querySelector<HTMLElement>('#browser-support')!.textContent = WEBGPU_REQUIREMENTS;
 const parameters = { ...DEFAULT_PARAMETERS };
 const camera = new Camera();
-const controls = bindControls(parameters, { reset: () => renderer?.resetCamera(), boost: direction => renderer?.boostObserver(direction) ?? false });
+const controls = bindControls(parameters, {
+  reset: () => renderer?.resetCamera(),
+  boost: direction => renderer?.boostObserver(direction) ?? false,
+  bridge: () => renderer?.crossLightCone() ?? false,
+  lens: mode => renderer?.setSpacelikeView(mode) ?? false,
+  resetView: opposite => renderer?.resetSpacelikeView(opposite),
+});
 const events = new AbortController();
 const panel = document.querySelector<HTMLElement>('#diagnostics-panel')!;
 const panelToggle = document.querySelector<HTMLButtonElement>('#panel-toggle')!;
@@ -93,10 +100,18 @@ function start(): void {
       showSolverWarning(stats.solverWarning);
       taaWeight.textContent = stats.temporalWeight === null ? '关闭' : `${(stats.temporalWeight*100).toFixed(2)}% 当前帧`;
       observerStatus.textContent = stats.observerStatus;
+      const hint = stats.negativeReception && !parameters.maximalExtension && parameters.scene === 'single'
+        ? '当前分片的接收量为负，正能量星空可能全黑。' +
+          (stats.trajectory ? '可点「初始化另一分片」或开启最大延拓。' : '可转向另一分片或开启最大延拓。')
+        : '';
+      if (receptionHint.textContent !== hint) {
+        receptionHint.textContent = hint;
+        receptionHint.hidden = !hint;
+      }
       position.textContent = stats.position.map((value) => value.toFixed(2)).join(', ');
       direction.textContent = stats.direction.map((value) => value.toFixed(3)).join(', ');
       elapsed.textContent = `${stats.time.toFixed(1)} s`;
-      controls.sync(stats.pipeline);
+      controls.sync(stats.pipeline,stats.trajectory);
     },
     onError: (message) => {
       showFps(null);
@@ -114,7 +129,7 @@ function start(): void {
       cameraMode.textContent = mode === 'orbit' ? '轨道模式' : '自由视角';
       controls.sync();
       inputHelp.textContent = parameters.scene === 'single' && parameters.observerMode === -1
-        ? 'G 退出四维模式，T 暂停使用。WASD / RF 施加推力，滚轮调推力；左键转头、QE 滚转。'
+        ? 'G 退出四维模式，C 在近光速区间跨光锥。WASD / RF 施加推力，滚轮调推力，左键转头、QE 滚转。'
         : mode === 'orbit'
         ? 'T 切换自由视角。左键 / WASD 绕黑洞转，右键独立摆头，松手后惯性滑停；中键平滑回正，滚轮拉近 / 拉远黑洞，FOV 不变。'
         : 'T 切换轨道模式。左键转向，QE 滚转，松手后惯性滑停；WASD / RF 平移，滚轮调整移动速度。返回轨道模式后，环绕中心和轴会平滑归位。';

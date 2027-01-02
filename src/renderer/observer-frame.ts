@@ -1,6 +1,6 @@
 import type { CameraBasis } from '../camera/camera.ts';
 import type { Parameters } from '../physics/parameters.ts';
-import type { ObserverTrajectory } from '../physics/observer-trajectory.ts';
+import type { ObserverTrajectory, TetradFrame } from '../physics/observer-trajectory.ts';
 import { TemporalState } from './temporal.ts';
 
 // Application.cpp: ordinary camera -> velocity / TAA -> trajectory integration
@@ -23,3 +23,27 @@ export function advanceObserverFrame(
   }
   return frame;
 }
+
+// A compact lens can turn, cross a sheet boundary or traverse a causal
+// bridge while the free camera orientation and transported event stay fixed.
+export function lensChanged(previous?: TetradFrame, current?: TetradFrame): boolean {
+  if (!current || !previous) return current !== previous;
+  const differs = (a?: number[], b?: number[]) => !a || !b ? a !== b
+    : a.some((v,i) => Math.fround(v) !== Math.fround(b[i]));
+  return current.sign !== previous.sign || current.outgoing !== previous.outgoing ||
+    differs(current.view,previous.view) || differs(current.projection,previous.projection) ||
+    differs(current.boostAxis,previous.boostAxis);
+}
+
+export function trajectoryReadout(t: ObserverTrajectory, p: Parameters) {
+  const { speed, hasStaticObserver } = t.localMotion(p.spin*.5,p.charge*.5);
+  return {
+    speed, hasStaticObserver, stopped: t.stopped, path: t.properTime,
+    past: t.isPastDirected, space: t.usesSpacelikeView, view: t.spacelikeMode, sheet: t.spacelikeChart,
+    viewLimit: t.viewLimit, seam: t.onSeam, toSpace: t.causalSign < 0,
+    canBridge: !t.bridgeActive && t.inBridgeBand(speed),
+    progress: t.bridgeActive ? t.bridgeElapsed : null,
+  };
+}
+
+export type TrajectoryReadout = ReturnType<typeof trajectoryReadout>;

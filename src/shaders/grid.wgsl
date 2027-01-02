@@ -1,6 +1,6 @@
 // NPGS BlackHole_common.glsl GridColor / GridColorSimple.
 // Native surface order is preserved; roots are sorted within each surface only.
-// Whitehole=0; trace integration remains restricted to the positive-r sheet.
+// Each grid emitter uses its own local projection relative to the receiver.
 const kPi: f32 = 3.14159265358979323846;
 
 fn Vec2ToTheta(v1: vec2<f32>, v2: vec2<f32>) -> f32 {
@@ -216,14 +216,8 @@ fn GridColorSimpleExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: 
                 var E_emit: f32 = -dot(HitP_cov, U_zamo);
                 if (GridIntensity > 0.01) {
                     var GridCol: vec4<f32> = vec4<f32>(TargetColor * 2.0, 1.0);
-                    if (E_emit < 0.0) {
-                        var cMax: f32 = max(max(GridCol.r, GridCol.g), GridCol.b);
-                        var cMin: f32 = min(min(GridCol.r, GridCol.g), GridCol.b);
-                        GridCol = vec4<f32>(vec3<f32>(cMax + cMin) - GridCol.rgb, GridCol.a);
-                        // Native Whitehole=0 suppresses emission, but still accumulates alpha.
-                        if (!whitehole) { GridCol = vec4<f32>(0.0); }
-                    }
-                    var Alpha: f32 = GridIntensity * 0.8;
+                    GridCol = ApplyEmissionSign(GridCol,E_emit,whitehole);
+                    let Alpha = GridIntensity * 0.8 * GridCol.a;
                     CurrentResult = vec4<f32>(CurrentResult.rgb + GridCol.rgb * Alpha * (1.0 - CurrentResult.a), CurrentResult.a);
                     CurrentResult.a   += Alpha * (1.0 - CurrentResult.a);
                 }
@@ -261,13 +255,8 @@ fn GridColorSimpleExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: 
         if (GridIntensity > 0.01) {
             var RingColor: vec3<f32> = 0.3*vec3<f32>(1.0, 1.0, 1.0);
             var GridCol: vec4<f32> = vec4<f32>(RingColor * 5.0, 1.0);
-            if (E_emit_disk < 0.0) {
-                var cMax: f32 = max(max(GridCol.r, GridCol.g), GridCol.b);
-                var cMin: f32 = min(min(GridCol.r, GridCol.g), GridCol.b);
-                GridCol = vec4<f32>(vec3<f32>(cMax + cMin) - GridCol.rgb, GridCol.a);
-                if (!whitehole) { GridCol = vec4<f32>(0.0); }
-            }
-            var Alpha: f32 = GridIntensity * 0.8;
+            GridCol = ApplyEmissionSign(GridCol,E_emit_disk,whitehole);
+            let Alpha = GridIntensity * 0.8 * GridCol.a;
             CurrentResult = vec4<f32>(CurrentResult.rgb + GridCol.rgb * Alpha * (1.0 - CurrentResult.a), CurrentResult.a);
             CurrentResult.a   += Alpha * (1.0 - CurrentResult.a);
         }
@@ -348,7 +337,7 @@ fn GridColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
                 var norm: f32 = sqrt(max(1e-9, abs(norm_sq)));
                 var U_zamo: vec4<f32> = U_zamo_unnorm / norm;
                 var E_emit: f32 = -dot(iP_cov, U_zamo);
-                var Shift: f32 = 1.0/ max(1e-6, abs(E_emit));
+                let Shift = CameraFrequencyRatio(E_emit,1e-6);
                 var PatternPos: vec3<f32> = HitPos;
                 var PatternTime: f32 = HitTime;
                 if (isoutgoing) {
@@ -378,7 +367,8 @@ fn GridColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
                     var BlackbodyColor: vec3<f32> = KelvinToRgb(BaseTemp * Shift);
                     var Intensity: f32 = min(1.5 * pow(Shift, 4.0), 20.0);
                     var GridCol: vec4<f32> = vec4<f32>(BlackbodyColor * Intensity, 1.0);
-                    var Alpha: f32 = GridIntensity * 0.5;
+                    GridCol = ApplyEmissionSign(GridCol,E_emit,whitehole);
+                    let Alpha = GridIntensity * 0.5 * GridCol.a;
                     CurrentResult = vec4<f32>(CurrentResult.rgb + GridCol.rgb * Alpha * (1.0 - CurrentResult.a), CurrentResult.a);
                     CurrentResult.a   += Alpha * (1.0 - CurrentResult.a);
                 }
@@ -413,12 +403,13 @@ fn GridColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
         if (GridIntensity > 0.01) {
             var U_zero: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);
             var E_emit: f32 = -dot(iP_cov, U_zero);
-            var Shift: f32 = 1.0 / max(1e-6, abs(E_emit));
+            let Shift = CameraFrequencyRatio(E_emit,1e-6);
             var BaseTemp: f32 = 6500.0;
             var BlackbodyColor: vec3<f32> = KelvinToRgb(BaseTemp * Shift);
             var Intensity: f32 = min(2.0 * pow(Shift, 4.0), 30.0);
             var GridCol: vec4<f32> = vec4<f32>(BlackbodyColor * Intensity, 1.0);
-            var Alpha: f32 = GridIntensity * 0.5;
+            GridCol = ApplyEmissionSign(GridCol,E_emit,whitehole);
+            let Alpha = GridIntensity * 0.5 * GridCol.a;
             CurrentResult = vec4<f32>(CurrentResult.rgb + GridCol.rgb * Alpha * (1.0 - CurrentResult.a), CurrentResult.a);
             CurrentResult.a   += Alpha * (1.0 - CurrentResult.a);
         }

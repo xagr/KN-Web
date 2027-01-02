@@ -1,19 +1,21 @@
 import { traceAvailability } from '../renderer/trace-availability.ts';
 import { separatedDiagnostic } from '../renderer/optional-scenes.ts';
+import { bindObserver, type ObserverActions } from './observer.ts';
+import type { TrajectoryReadout } from '../renderer/observer-frame.ts';
 import { bindSystems } from './systems.ts';
 import { PARAMETER_LIMITS, diagnosticMode, applyEmissionPreset, setParameter, type NumericParameter, type Parameters } from '../physics/parameters.ts';
 
 const separatedNotes = [
   '',
   '绿色标出被视界捕获的光线，青色标出其他终止位置。',
-  '红色通道表示通过类光检查，绿色表示观者能量为负，蓝色表示能量大小。单位正能量的类光光线呈洋红色。',
+  '红通道检查类光条件。普通类时镜头的绿、蓝通道显示入射方向分量。四维或类空镜头的绿、蓝通道分别表示接收量为负和接收量的绝对值。类空画面最后旋转色相 90°。',
   '蓝到红表示计划的角向积分步数由少到多，128 步为中点。纯解析旋转为 0 步。',
   '蓝到红表示天空频移因子由小到大，紫色对应无频移。',
   '棋盘格只显示在光线击中的致密星表面。',
   '下半屏的背景亮度乘以引力透镜的面积放大率，上半屏保留原亮度。',
 ];
 
-export function bindControls(parameters: Parameters, actions: { reset?: () => void; boost?: (direction: 'look' | 'velocity') => boolean } = {}): { sync: (pipeline?: string) => void; dispose: () => void } {
+export function bindControls(parameters: Parameters, actions: ObserverActions & { reset?: () => void } = {}): { sync: (pipeline?: string, trajectory?: TrajectoryReadout) => void; dispose: () => void } {
   const controller = new AbortController();
   const syncSystem = bindSystems(parameters,controller.signal,actions.reset);
   const diagnostic = document.querySelector<HTMLSelectElement>('#native-debug')!;
@@ -32,31 +34,7 @@ export function bindControls(parameters: Parameters, actions: { reset?: () => vo
     const mode = Number(grid.value);
     if (mode === -1 || mode === 0 || mode === 1 || mode === 2) parameters.spatialGrid = mode;
   }, { signal: controller.signal });
-  const observer = document.querySelector<HTMLSelectElement>('#observer-mode')!;
-  const syncObserver = (): void => {
-    observer.value = parameters.scene === 'single' ? String(parameters.observerMode) : '0';
-    for (const button of document.querySelectorAll<HTMLButtonElement>('[data-boost]')) button.disabled = parameters.observerMode !== -1;
-  };
-  syncObserver();
-  for (const key of ['observerThrust','boostRapidity'] as const) {
-    const input = document.querySelector<HTMLInputElement>(`[data-parameter="${key}"]`)!;
-    input.value = String(parameters[key]);
-    input.addEventListener('input', () => {
-      const value = Math.fround(input.valueAsNumber);
-      if (Number.isFinite(value) && (key !== 'observerThrust' || value >= 0)) parameters[key] = value;
-    }, { signal: controller.signal });
-    input.addEventListener('blur', () => { input.value = String(parameters[key]); }, { signal: controller.signal });
-  }
-  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-boost]')) button.addEventListener('click', () => {
-    const direction = button.dataset.boost === 'look' ? 'look' : 'velocity';
-    const ok = actions.boost?.(direction) ?? false;
-    document.querySelector<HTMLElement>('#boost-status')!.textContent = ok ? '已施加瞬时加速。' : '未施加：请启用四维模式并使用可计算的快度。';
-  }, { signal: controller.signal });
-  observer.addEventListener('change', () => {
-    const mode = Number(observer.value);
-    if (mode === -1 || mode === 0 || mode === 1 || mode === 2 || mode === 3) parameters.observerMode = mode;
-    syncObserver();
-  }, { signal: controller.signal });
+  const syncObserver = bindObserver(parameters,actions,controller.signal);
   for (const key of ['universeSign','universeIndex'] as const) {
     const input = document.querySelector<HTMLSelectElement>(`[data-extension="${key}"]`)!;
     input.value = String(parameters[key]);
@@ -160,7 +138,7 @@ export function bindControls(parameters: Parameters, actions: { reset?: () => vo
   panel.addEventListener('change',syncTrace,{ signal: controller.signal });
   document.querySelector('#emission-preset')!.addEventListener('click',syncTrace,{ signal: controller.signal });
   return {
-    sync: (submitted) => {
+    sync: (submitted, trajectory) => {
       if (submitted && pipeline !== submitted) {
         pipeline = submitted;
         stepOption.textContent = pipeline.startsWith('separated') ? '3 · 角向积分步数'
@@ -172,17 +150,13 @@ export function bindControls(parameters: Parameters, actions: { reset?: () => vo
       document.querySelector<HTMLInputElement>('#imaginary-charge')!.checked = parameters.imaginaryCharge;
       document.querySelector<HTMLInputElement>('[data-toggle="maximalExtension"]')!.checked = parameters.maximalExtension;
       syncPreset();
-      syncObserver();
+      syncObserver(trajectory);
       for (const key of ['universeSign','universeIndex'] as const) {
         const input = document.querySelector<HTMLSelectElement>(`[data-extension="${key}"]`)!;
         if (document.activeElement !== input) input.value = String(parameters[key]);
       }
       grid.value = String(parameters.spatialGrid);
       diagnostic.value = String(parameters.nativeDebug);
-      for (const key of ['observerThrust','boostRapidity'] as const) {
-        const input = document.querySelector<HTMLInputElement>(`[data-parameter="${key}"]`)!;
-        if (document.activeElement !== input) input.value = String(parameters[key]);
-      }
       for (const { input, key } of controls) {
         if (document.activeElement !== input) input.value = String(parameters[key]);
       }

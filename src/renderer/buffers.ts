@@ -2,6 +2,8 @@ import commonShader from '../shaders/common.wgsl?raw';
 import verificationShader from '../shaders/verify-uniforms.wgsl?raw';
 import { UniformData, UNIFORM_SIZES } from './uniform-layout.ts';
 
+const snapshotBytes = UNIFORM_SIZES.reduce((total,size)=>total+size,0);
+
 export class UniformBuffers {
   readonly data = new UniformData();
   readonly layout: GPUBindGroupLayout;
@@ -44,7 +46,7 @@ export class UniformBuffers {
   async verify(): Promise<number> {
     const device = this.device;
     const outputLayout = device.createBindGroupLayout({ entries: [{
-      binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage', minBindingSize: 368 },
+      binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage', minBindingSize: snapshotBytes },
     }] });
     const pipeline = await device.createComputePipelineAsync({
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.layout, outputLayout] }),
@@ -53,8 +55,8 @@ export class UniformBuffers {
         entryPoint: 'verify_uniforms',
       },
     });
-    const output = device.createBuffer({ size: 368, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-    const readback = device.createBuffer({ size: 368, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const output = device.createBuffer({ size: snapshotBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const readback = device.createBuffer({ size: snapshotBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     try {
       // Capture immediately before submission, without await: later frames cannot
       // overwrite this snapshot before the verification dispatch enters the queue.
@@ -67,7 +69,7 @@ export class UniformBuffers {
       pass.setBindGroup(1, device.createBindGroup({ layout: outputLayout, entries: [{ binding: 0, resource: { buffer: output } }] }));
       pass.dispatchWorkgroups(1);
       pass.end();
-      encoder.copyBufferToBuffer(output, 0, readback, 0, 368);
+      encoder.copyBufferToBuffer(output, 0, readback, 0, snapshotBytes);
       device.queue.submit([encoder.finish()]);
       await readback.mapAsync(GPUMapMode.READ);
       const actual = new Float32Array(readback.getMappedRange());

@@ -83,7 +83,7 @@ fn ShadeDenseSurface(base: vec4f, pattern: vec4f, omega: f32, emissionEnergy: f3
     let animation = emissionTime*0.01;
     let noisePos = texturePos+vec3<f32>(sin(animation)*2.0,cos(animation)*2.0,0);
     let baseTemp = 6000.0*clamp(FbmStandalone(noisePos)*0.2+0.8,0.5,1.5);
-    let shift = 1.0/max(1e-9,abs(emissionEnergy));
+    let shift = CameraFrequencyRatio(emissionEnergy,1e-9);
     var color = KelvinToRgb(baseTemp*pow(shift,settings.surface.z));
     let redshiftIntensity = pow(shift,settings.surface.w);
     var intensity = pow(baseTemp/6000.0,settings.surface.y)*redshiftIntensity;
@@ -99,13 +99,7 @@ fn ShadeDenseSurface(base: vec4f, pattern: vec4f, omega: f32, emissionEnergy: f3
         intensity = clamp(checker*0.7+0.3,0.0,1.0)*redshiftIntensity;
     }
     var star = vec4<f32>(settings.control.x*color*intensity,1);
-    // NPGS retains inverted negative-energy emission only with Whitehole enabled.
-    if (emissionEnergy < 0.0) {
-        let cMax = max(max(star.r,star.g),star.b);
-        let cMin = min(min(star.r,star.g),star.b);
-        star = vec4<f32>(vec3<f32>(cMax+cMin)-star.rgb,star.a);
-        if (settings.control.z < 0.5) { star = vec4<f32>(0); }
-    }
+    star = ApplyEmissionSign(star,emissionEnergy,settings.control.z > 0.5);
     result = vec4<f32>(result.rgb+star.rgb*star.a*(1.0-result.a),result.a+star.a*(1.0-result.a));
     return result;
 }

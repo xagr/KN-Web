@@ -1,7 +1,8 @@
 // Native Whitehole=1 maximum extension. The default TraceSceneRay is kept
 // separately so switching extension off restores the existing positive-r path.
 struct ExtendedTraceResult { ray: TraceResult, sign: f32, universeOffset: i32 };
-fn IsSkyStatus(status: u32) -> bool { return status == 1u || status == 2u || status == 4u || status == 5u; }
+// 1/2 select the side. Each additional universe adds three to the status.
+fn IsSkyStatus(status: u32) -> bool { return status % 3u != 0u; }
 fn TraceExtendedMaxStep(spin: f32, charge: f32) -> f32 {
     let a = spin*CONST_M;
     let Q = charge*CONST_M;
@@ -15,7 +16,7 @@ fn FinalizeExtended(input: TraceResult, sign: f32, offset: i32, naked: bool) -> 
     }
     return ExtendedTraceResult(ray,sign,offset);
 }
-fn TraceExtendedSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, velocity: vec3<f32>, frame: ObserverTetrad, gridMode: i32, gridTime: f32, debug: i32, settingsInput: RadiationSettings, massSolar: f32, rayUv: vec2<f32>, renderTime: f32, starInput: DenseStarSettings, extension: vec4<f32>) -> ExtendedTraceResult {
+fn TraceExtendedSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, frame: ObserverTetrad, gridMode: i32, gridTime: f32, debug: i32, settingsInput: RadiationSettings, massSolar: f32, rayUv: vec2<f32>, renderTime: f32, starInput: DenseStarSettings, extension: vec4<f32>) -> ExtendedTraceResult {
     var settings = settingsInput;
     settings.control.z = 1.0;
     var star = starInput;
@@ -36,51 +37,15 @@ fn TraceExtendedSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, cha
     let inner = 0.5-sqrt(max(0.0,discriminant));
     let hasSurface = starR != 0.0 && (naked || starR > outer);
     if (!naked && KerrSchildRadius(origin,a,currentSign) < inner) { universeOffset = 1; }
-    var state = State(vec4<f32>(origin, 0.0), vec4<f32>(0.0));
-    if (length(origin) > boundary) {
-        let b = dot(origin, direction);
-        let c = dot(origin, origin)-(boundary-1.0)*(boundary-1.0);
-        let delta = b*b-c;
-        if (delta < 0.0) { return FinalizeExtended(TraceResult(direction,TRACE_ESCAPED,0u,0.0,vec4<f32>(0),1.0),currentSign,universeOffset,naked); }
-        let tEnter = -b-sqrt(delta);
-        if (tEnter > 0.0) { state.X = vec4<f32>(origin+direction*tEnter, -tEnter); }
-        else if (-b+sqrt(delta) <= 0.0) { return FinalizeExtended(TraceResult(direction,TRACE_ESCAPED,0u,0.0,vec4<f32>(0),1.0),currentSign,universeOffset,naked); }
-    }
-    var fade = GravityFadeAt(state.X.xyz,boundary);
     var outgoing = mode == -1 && frame.outgoing;
-    var geo = ComputeGeometryScalars(state.X.xyz, a, Q, fade, currentSign, outgoing);
+    let launch = StartObserverRay(origin,direction,a,Q,currentSign,outgoing,boundary,mode,frame,debug);
+    result = launch.result;
+    if (result.status != TRACE_STOPPED) { return FinalizeExtended(result,currentSign,universeOffset,naked); }
+    var state = launch.state;
+    var geo = launch.geo;
+    var fade = GravityFadeAt(state.X.xyz,boundary);
     let cameraR = geo.r;
-    if (!naked && cameraR < inner) { universeOffset = 1; }
-    if (abs(cameraR) < 1e-6) { result.status = TRACE_INVALID; return FinalizeExtended(result,currentSign,universeOffset,naked); }
-    if (mode == -1) {
-        state.P = GetTetradMomentum(direction,state.X,a,Q,fade,initialSign,outgoing,frame.outgoing,frame.U,frame.e1,frame.e2,frame.e3);
-    } else { state.P = GetObserverMomentum(direction,state.X,a,Q,fade,initialSign,outgoing,mode,velocity); }
-    if (all(state.P == vec4<f32>(114514.0))) {
-        outgoing = true;
-        if (mode == -1) {
-            state.P = GetTetradMomentum(direction,state.X,a,Q,fade,initialSign,true,frame.outgoing,frame.U,frame.e1,frame.e2,frame.e3);
-        } else { state.P = GetObserverMomentum(direction,state.X,a,Q,fade,initialSign,true,mode,velocity); }
-        geo = ComputeGeometryScalars(state.X.xyz,a,Q,fade,currentSign,true);
-    }
-    result.energy = -state.P.w;
-    if (all(state.P == vec4<f32>(114514.0))) { result.status = TRACE_OPAQUE; result.accumulated.a = 1.0; return FinalizeExtended(result,currentSign,universeOffset,naked); }
-    if (debug == 2) {
-        result.status = TRACE_OPAQUE;
-        // Native diagnostic returns before conservation energy is packaged.
-        result.energy = 1.0;
-        result.accumulated = vec4<f32>(DebugInitialMomentum(state.P,state.X,mode,initialSign,a,Q,fade,outgoing,velocity),1);
-        return FinalizeExtended(result,currentSign,universeOffset,naked);
-    }
-    // Native static-limit test: only mode 0 is excluded from the ergoregion.
-    if (mode == 0 && currentSign > 0.0) {
-        let cosThetaSq = state.X.y*state.X.y/(cameraR*cameraR+1e-20);
-        let sl = 0.25-MetricQ2(Q)-a*a*cosThetaSq;
-        if (sl >= 0.0 && cameraR < 0.5+sqrt(sl) && cameraR > 0.5-sqrt(sl)) {
-            result.status = TRACE_OPAQUE; result.accumulated.a = 1.0; return FinalizeExtended(result,currentSign,universeOffset,naked);
-        }
-    }
-    let E = -state.P.w;
-    result.energy = E;
+    let E = result.energy;
     let shellLimit = ProgradePhotonRadius(spin, Q)-0.001;
     let originalLimit = u32(TraceExtendedMaxStep(spin,charge)*quality*(1.0+0.3*quality));
     var rayMarchPhase = 0.0;
@@ -101,7 +66,7 @@ fn TraceExtendedSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, cha
     for (var count = 0u; ; count++) {
         result.steps = count;
         let distance = length(state.X.xyz);
-        if (distance > boundary) {
+        if (count > 0u && distance > boundary) {
             var ingoingState = state;
             if (outgoing) { ingoingState = transformKerrSchild_YSpin(state, currentSign, CONST_M, a, Q, true); }
             // Original far-boundary escape direction is -P_cov in ingoing chart.

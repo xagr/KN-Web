@@ -16,8 +16,45 @@ fn WavelengthToRgb(wavelength: f32) -> vec3<f32> {
         *(0.1*(color.r+color.g+color.b)+0.9);
 }
 
+// NPGS RayReceiver. Both projections carry the same optical normalization.
+// Only the ratio enters the spectrum. The signs select the visible branch.
+fn CameraFrequencyRatio(emitted: f32, epsilon: f32) -> f32 {
+    let received = abs(ReceiverEnergy);
+    return received/max(epsilon*received,abs(emitted));
+}
+
 fn BackgroundFrequencyShift(energy: f32, maximum: f32) -> f32 {
-    return clamp(1.0/max(1e-14,abs(energy)),1.0/maximum,maximum);
+    if (ReceiverEnergy == 0.0) { return 0.0; }
+    return clamp(CameraFrequencyRatio(energy,1e-14),1.0/maximum,maximum);
+}
+
+fn OppositeHue(color: vec3f) -> vec3f {
+    let high = max(color.r,max(color.g,color.b));
+    let low = min(color.r,min(color.g,color.b));
+    return vec3f(high+low)-color;
+}
+
+fn ApplyEmissionSign(color: vec4f, emitted: f32, extended: bool) -> vec4f {
+    if (emitted*ReceiverEnergy < 0.0) {
+        if (!extended) { return vec4f(0); }
+        return vec4f(OppositeHue(color.rgb),color.a);
+    }
+    return color;
+}
+
+// The spacelike lens rotates HSV hue +90° after the sky and all layers
+// have been combined. Preserve gray and the full HDR range.
+fn SpacelikeDisplayColor(color: vec3f) -> vec3f {
+    let high = max(color.r,max(color.g,color.b));
+    let low = min(color.r,min(color.g,color.b));
+    let chroma = high-low;
+    if (chroma == 0.0) { return color; }
+    var hue: f32;
+    if (high == color.r) { hue = (color.g-color.b)/chroma; }
+    else if (high == color.g) { hue = 2.0+(color.b-color.r)/chroma; }
+    else { hue = 4.0+(color.r-color.g)/chroma; }
+    let wave = abs(fract((vec3f(hue)+vec3f(1.5,5.5,3.5))/6.0)*6.0-3.0);
+    return low+chroma*clamp(wave-1.0,vec3f(0),vec3f(1));
 }
 
 // Color portion of SampleBackground after the cube lookup. The original DEBUG=6

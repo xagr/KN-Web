@@ -55,16 +55,15 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (game.debugView == 3u || game.debugView == 4u) {
         if (traced.status == TRACE_INVALID) { return vec4<f32>(0.38, 0.05, 0.28, select(1.0,0.0,game.postEnabled > 0.5)); }
         if (game.debugView == 4u) {
-            return SceneColor(traced.accumulated,0.0);
+            return LensColor(traced.accumulated,0.0);
         }
         var accumulated = traced.accumulated;
         let shift = BackgroundFrequencyShift(traced.energy,blackHole.backShiftMax);
-        if (accumulated.a < 0.99 && IsSkyStatus(traced.status) && traced.energy >= 0.0) {
-            let transmission = 1.0-accumulated.a;
-            accumulated += 0.9999999*MapBackground(skyColor,shift)*vec4<f32>(
-                pow(transmission,1.0),pow(transmission,1.6),pow(transmission,2.5),1);
+        let transmission = select(1.0-accumulated.a,accumulated.a,CURVED_MEDIA);
+        if (IsSkyStatus(traced.status) && !MaterialOpaque(accumulated)) {
+            accumulated += TransmittedSky(skyColor,shift,transmission,traced.energy*ReceiverEnergy < 0.0);
         }
-        return SceneColor(accumulated,select(1.0,shift,blackHole.frequencyShift > 0.5));
+        return LensColor(accumulated,select(1.0,shift,blackHole.frequencyShift > 0.5));
     }
     if (game.debugView == 5u) { return BackgroundColor(skyColor, 1.0); }
     var color = vec3<f32>(0.5) + 0.5 * direction;
@@ -94,6 +93,24 @@ fn MapBackground(sampled: vec4<f32>,shift: f32) -> vec4<f32> {
     if (blackHole.frequencyShift > 0.5) { return ShiftBackground(sampled,shift,blackHole.backgroundBrightness); }
     return sampled;
 }
+// The sign at the sky belongs to this ray. A precomputed pixel carries
+// it in the status fraction, independently of the current shader invocation.
+fn TransmittedSky(sampled: vec4f, shift: f32, transmission: f32, opposite: bool) -> vec4f {
+    if (shift == 0.0 || (opposite && !MaximalExtensionEnabled())) { return vec4f(0); }
+    let limit = blackHole.backShiftMax;
+    var sky = MapBackground(sampled,clamp(shift,1.0/limit,limit));
+    if (opposite) { sky = vec4f(OppositeHue(sky.rgb),sky.a); }
+    let t = transmission;
+    return 0.9999999*sky*vec4f(t,pow(t,1.6),t*t*sqrt(t),1);
+}
+
+fn LensColor(color: vec4f, shift: f32) -> vec4f {
+    if (SpacelikeCamera()) {
+        return SceneColor(vec4f(SpacelikeDisplayColor(color.rgb),color.a),shift);
+    }
+    return SceneColor(color,shift);
+}
+
 fn BackgroundColor(sampled: vec4<f32>,energy: f32) -> vec4<f32> {
     let shift = select(1.0,BackgroundFrequencyShift(energy,blackHole.backShiftMax),blackHole.frequencyShift > 0.5);
     return SceneColor(MapBackground(sampled,shift),shift);

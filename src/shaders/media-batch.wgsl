@@ -8,7 +8,8 @@ struct MediaBatchParams {
 struct MediaRay {
     distortion: vec4f,
     phase: vec2f, thermal: vec2f,
-    count: u32, energy: f32, jetEnd: u32,
+    // The receiver fills the last 4 bytes of the existing 48-byte slot.
+    count: u32, energy: f32, jetEnd: u32, receiver: f32,
 }
 struct MediaChord {
     x0: vec4f, x1: vec4f,
@@ -120,7 +121,7 @@ fn cs_record(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
         // An earlier opaque chord can hide an invalid later interval.
         chordCount = REPLAY;
     }
-    rays.data[raySlot] = MediaRay(pair.distortion,stream.phase,stream.thermal,chordCount,ray.energy,jetEnd);
+    rays.data[raySlot] = MediaRay(pair.distortion,stream.phase,stream.thermal,chordCount,ray.energy,jetEnd,ReceiverEnergy);
 }
 
 @compute @workgroup_size(MEDIA_GROUP_SIZE, MEDIA_GROUP_SIZE)
@@ -132,6 +133,7 @@ fn cs_shade(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index
     if (raySlot==0u) { atomicStore(&rays.extra,0u); }
     let ray = rays.data[raySlot];
     if (ray.count==0u || ray.count==REPLAY) { return; }
+    ReceiverEnergy = ray.receiver;
     stream.phase = ray.phase;
     stream.thermal = ray.thermal;
     var color = vec4f(0,0,0,1);

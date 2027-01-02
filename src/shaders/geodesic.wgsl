@@ -11,7 +11,7 @@ struct TraceResult {
     direction: vec3<f32>, status: u32,
     steps: u32, nullError: f32,
     accumulated: vec4<f32>, // premultiplied emission and opacity (remaining transmission for CURVED_MEDIA)
-    energy: f32, // -P_cov.w, normalized observer photon energy is 1
+    energy: f32, // conserved -P_cov.w, in the same units as ReceiverEnergy
 };
 
 fn GravityFadeAt(position: vec3<f32>, boundary: f32) -> f32 {
@@ -43,9 +43,51 @@ fn TraceStepBudget(spin: f32, charge: f32, quality: f32) -> u32 {
     return u32(TraceMaxStep(spin,charge)*quality*(1.0+0.3*quality));
 }
 
-struct ObserverTetrad { U: vec4<f32>, e1: vec4<f32>, e2: vec4<f32>, e3: vec4<f32>, outgoing: bool };
+// All Hamilton entry points use the same camera event and locally measured
+// receiver projection before any far-field intersection or KS chart change.
+struct ObserverStart {
+    state: State,
+    geo: KerrGeometry,
+    result: TraceResult,
+};
+fn StartObserverRay(origin: vec3f, direction: vec3f, a: f32, q: f32, side: f32,
+                    outgoing: bool, boundary: f32, mode: i32, frame: ObserverTetrad, debug: i32) -> ObserverStart {
+    var result = TraceResult(vec3f(0),TRACE_STOPPED,0u,0.0,vec4f(0),1.0);
+    var state = State(vec4f(origin,0),vec4f(0));
+    let fade = GravityFadeAt(origin,boundary);
+    var geo = ComputeGeometryScalars(origin,a,q,fade,side,outgoing);
+    if (abs(geo.r)<1e-6) {
+        result.status = TRACE_INVALID;
+        return ObserverStart(state,geo,result);
+    }
+    if (mode == -1) {
+        state.P = GetTetradMomentum(CausalCameraRay(direction),geo,frame);
+    } else {
+        state.P = GetObserverMomentum(direction,origin,geo,mode);
+    }
+    result.energy = -state.P.w;
+    if (debug == 2 || ReceiverEnergy == 0.0) {
+        result.status = TRACE_OPAQUE;
+        result.accumulated.a = 1.0;
+        if (debug == 2) {
+            result.accumulated = vec4f(DebugInitialMomentum(state.P,geo,direction,mode),1);
+        }
+        return ObserverStart(state,geo,result);
+    }
+    if (length(origin)>boundary) {
+        let entry = EnterCameraRay(origin,state.P,geo,boundary);
+        if (entry.escaped) {
+            result.direction = entry.direction;
+            result.status = TRACE_ESCAPED;
+        } else {
+            state.X = entry.event;
+            geo = ComputeGeometryScalars(state.X.xyz,a,q,0.0,side,outgoing);
+        }
+    }
+    return ObserverStart(state,geo,result);
+}
 
-fn TraceSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, velocity: vec3<f32>, frame: ObserverTetrad, gridMode: i32, gridTime: f32, debug: i32, settings: RadiationSettings, massSolar: f32, rayUv: vec2<f32>, renderTime: f32, star: DenseStarSettings) -> TraceResult {
+fn TraceSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, frame: ObserverTetrad, gridMode: i32, gridTime: f32, debug: i32, settings: RadiationSettings, massSolar: f32, rayUv: vec2<f32>, renderTime: f32, star: DenseStarSettings) -> TraceResult {
     var result = TraceResult(vec3<f32>(0.0), TRACE_STOPPED, 0u, 0.0, vec4<f32>(0), 1.0);
     let starR = select(0.0,DenseStarRadius(star),RADIATION_ENABLED);
     let emitting = RADIATION_ENABLED && (HasDisk(settings) || HasJet(settings));
@@ -58,45 +100,20 @@ fn TraceSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32
     let outer = 0.5+sqrt(max(0.0,discriminant));
     let inner = 0.5-sqrt(max(0.0,discriminant));
     let hasSurface = starR != 0.0 && (naked || starR > outer);
-    var state = State(vec4<f32>(origin, 0.0), vec4<f32>(0.0));
-    if (length(origin) > boundary) {
-        let b = dot(origin, direction);
-        let c = dot(origin, origin)-(boundary-1.0)*(boundary-1.0);
-        let delta = b*b-c;
-        if (delta < 0.0) { return TraceResult(direction, TRACE_ESCAPED, 0u, 0.0, vec4<f32>(0), 1.0); }
-        let tEnter = -b-sqrt(delta);
-        if (tEnter > 0.0) { state.X = vec4<f32>(origin+direction*tEnter, -tEnter); }
-        else if (-b+sqrt(delta) <= 0.0) { return TraceResult(direction, TRACE_ESCAPED, 0u, 0.0, vec4<f32>(0), 1.0); }
-    }
-    var fade = GravityFadeAt(state.X.xyz,boundary);
     var outgoing = mode == -1 && frame.outgoing;
-    var geo = ComputeGeometryScalars(state.X.xyz, a, Q, fade, 1.0, outgoing);
+    let launch = StartObserverRay(origin,direction,a,Q,1.0,outgoing,boundary,mode,frame,debug);
+    result = launch.result;
+    if (result.status != TRACE_STOPPED) { return result; }
+    var state = launch.state;
+    var geo = launch.geo;
+    var fade = GravityFadeAt(state.X.xyz,boundary);
     let cameraR = geo.r;
-    if (cameraR < 1e-6) { result.status = TRACE_INVALID; return result; }
-    if (mode == -1) {
-        state.P = GetTetradMomentum(direction,state.X,a,Q,fade,1.0,outgoing,frame.outgoing,frame.U,frame.e1,frame.e2,frame.e3);
-    } else { state.P = GetObserverMomentum(direction,state.X,a,Q,fade,1.0,outgoing,mode,velocity); }
-    if (all(state.P == vec4<f32>(114514.0))) { result.status = TRACE_OPAQUE; result.accumulated.a = 1.0; return result; }
-    if (debug == 2) {
-        result.status = TRACE_OPAQUE;
-        result.accumulated = vec4<f32>(DebugInitialMomentum(state.P,state.X,mode,1.0,a,Q,fade,outgoing,velocity),1);
-        return result;
-    }
-    // Native static-limit test: only mode 0 is excluded from the ergoregion.
-    if (mode == 0) {
-        let cosThetaSq = state.X.y*state.X.y/(cameraR*cameraR+1e-20);
-        let sl = 0.25-MetricQ2(Q)-a*a*cosThetaSq;
-        if (sl >= 0.0 && cameraR < 0.5+sqrt(sl) && cameraR > 0.5-sqrt(sl)) {
-            result.status = TRACE_OPAQUE; result.accumulated.a = 1.0; return result;
-        }
-    }
     var termination = -1.0;
     if (!naked) {
         if (cameraR > outer) { termination = outer; }
         else if (cameraR > inner) { termination = inner; }
     }
-    let E = -state.P.w;
-    result.energy = E;
+    let E = result.energy;
     let shellLimit = ProgradePhotonRadius(spin, Q)-0.001;
     let originalLimit = TraceStepBudget(spin,charge,quality);
     var rayMarchPhase = 0.0;
@@ -119,7 +136,7 @@ fn TraceSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32
     for (var count = 0u; ; count++) {
         result.steps = count;
         let distance = length(state.X.xyz);
-        if (distance > boundary) {
+        if (count > 0u && distance > boundary) {
             var ingoingState = state;
             if (outgoing) { ingoingState = transformKerrSchild_YSpin(state, 1.0, CONST_M, a, Q, true); }
             // Original far-boundary escape direction is -P_cov in ingoing chart.
@@ -259,39 +276,18 @@ fn TraceSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32
     }
 }
 
-fn TraceEmissionRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, velocity: vec3<f32>, frame: ObserverTetrad, gridMode: i32, gridTime: f32, debug: i32, settings: RadiationSettings, massSolar: f32, rayUv: vec2<f32>, renderTime: f32) -> TraceResult {
-    return TraceSceneRay(origin,direction,spin,charge,quality,mode,velocity,frame,gridMode,gridTime,debug,
-        settings,massSolar,rayUv,renderTime,DenseStarSettings());
+fn TraceGridRay(origin: vec3f, direction: vec3f, spin: f32, charge: f32, quality: f32,
+                mode: i32, frame: ObserverTetrad, gridMode: i32, gridTime: f32) -> TraceResult {
+    return TraceSceneRay(origin,direction,spin,charge,quality,mode,frame,gridMode,gridTime,0,
+        RadiationSettings(),blackHole.massSolar,vec2f(0),0.0,DenseStarSettings());
 }
 
-fn TraceDiagnosticRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, velocity: vec3<f32>, frame: ObserverTetrad, gridMode: i32, gridTime: f32, debug: i32) -> TraceResult {
-    return TraceEmissionRay(origin,direction,spin,charge,quality,mode,velocity,frame,
-        gridMode,gridTime,debug,RadiationSettings(),14900000.0,vec2<f32>(0),0.0);
-}
-
-// Preserve the static helper used by existing physical probes.
-fn TraceRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32) -> TraceResult {
-    return TraceObserverRay(origin,direction,spin,charge,quality,0,vec3<f32>(0));
-}
-
-fn TraceObserverRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, velocity: vec3<f32>) -> TraceResult {
-    return TraceTetradRay(origin,direction,spin,charge,quality,mode,velocity,ObserverTetrad());
-}
-
-// Grid-off entry preserved for existing physics callers.
-fn TraceTetradRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, velocity: vec3<f32>, frame: ObserverTetrad) -> TraceResult {
-    return TraceGridRay(origin,direction,spin,charge,quality,mode,velocity,frame,0,0.0);
-}
-
-fn TraceGridRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, velocity: vec3<f32>, frame: ObserverTetrad, gridMode: i32, gridTime: f32) -> TraceResult {
-    return TraceDiagnosticRay(origin,direction,spin,charge,quality,mode,velocity,frame,gridMode,gridTime,0);
-}
 fn PackDiagnostic(ray: TraceResult, debug: i32, maxStep: f32, maximumShift: f32) -> TraceResult {
     var result = ray;
     if (ray.status == TRACE_INVALID) { return result; }
     if (debug == 3) { result.accumulated = DebugStepColor(ray.steps,maxStep); result.direction = vec3<f32>(0); result.status = TRACE_OPAQUE; }
-    if (debug == 4 && (ray.status == TRACE_ESCAPED || ray.status == 2u || ray.status == 4u || ray.status == 5u)) {
-        let shift = clamp(1.0/max(1e-14,abs(ray.energy)),1.0/maximumShift,maximumShift);
+    if (debug == 4 && IsSkyStatus(ray.status)) {
+        let shift = BackgroundFrequencyShift(ray.energy,maximumShift);
         result.accumulated = DebugShiftColor(shift,maximumShift); result.status = TRACE_OPAQUE;
     }
     return result;

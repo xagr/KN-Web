@@ -31,9 +31,11 @@
           <div><dt>TAA 权重</dt><dd id="taa-weight">—</dd></div>
           <div><dt>运行时间</dt><dd id="elapsed">—</dd></div>
           <div><dt>位置 / Rs</dt><dd id="position">—</dd></div>
-          <div><dt>方向</dt><dd id="direction">—</dd></div>
+          <div title="四维模式显示镜头中心光线在当前 KS 坐标中的空间方向"><dt>方向</dt><dd id="direction">—</dd></div>
+          <div><dt>观者</dt><dd id="observer-status">—</dd></div>
           <div><dt>相机模式</dt><dd id="camera-mode" role="status" aria-live="polite">轨道模式</dd></div>
         </dl>
+        <p class="observer-help" id="reception-hint" role="status" hidden></p>
         <p class="note" id="trace-note" hidden></p>
         <div class="controls">
           <label for="scene">黑洞场景</label>
@@ -193,6 +195,33 @@
         </details>
         <details class="post-controls" id="observer-controls" open>
           <summary>四维观者控制</summary>
+          <div id="causal-controls" hidden>
+            <dl>
+              <div><dt>轨迹</dt><dd id="trajectory-status"></dd></div>
+              <div><dt id="speed-label">当地速度</dt><dd id="observer-speed"></dd></div>
+            </dl>
+            <div class="controls">
+              <label for="bridge-band">近光速区间宽度</label><input id="bridge-band" data-parameter="bridgeBand" type="number" step="0.001" />
+            </div>
+            <button id="cross-light-cone" type="button" aria-describedby="bridge-info" disabled>跨光锥 · C</button>
+            <progress id="bridge-progress" aria-label="跨光锥进度" max="1" hidden></progress>
+            <p class="observer-help" id="bridge-info"></p>
+            <div id="spacelike-controls" hidden>
+              <div class="controls">
+                <label for="spacelike-mode" id="lens-label">类空镜头</label>
+                <select id="spacelike-mode">
+                  <option value="0">A · 跨接缝</option>
+                  <option value="1">B · 固定分片</option>
+                </select>
+              </div>
+              <div class="actions">
+                <button type="button" id="reset-view">重置视野</button>
+                <button type="button" id="opposite-sheet">初始化另一分片</button>
+              </div>
+              <p class="observer-help">双曲视场下，左右键拖动均可转头，中键回正。A 可转向另一分片，B 在同一分片内做 Lorentz 变换。</p>
+            </div>
+            <p id="observer-hint" role="status"></p>
+          </div>
           <div class="controls">
             <label for="observer-thrust">固有加速度 / (c²/Rs)</label><input id="observer-thrust" data-parameter="observerThrust" type="number" min="0" step="0.1" />
             <label for="observer-charge">观者荷质参数 q/m</label><input id="observer-charge" data-parameter="observerCharge" type="number" step="0.1" />
@@ -200,7 +229,7 @@
           </div>
           <div class="actions"><button type="button" data-boost="look">沿视线加速</button><button type="button" data-boost="velocity">沿速度方向加速</button></div>
           <p id="boost-status" role="status"></p>
-          <p class="note">G 进入／退出四维模式。WASD / RF 施加推力，斜向保持相同推力大小；滚轮每档调整 1.2 倍。荷质参数作用于观者，区别于黑洞 Q*；默认 0。正／负快度沿选定方向加速／反向加速，静止时速度方向回退到视线方向。退出后恢复原普通相机位置并保持自由模式。</p>
+          <p class="note">点击画布后按 G 进入或退出。WASD / RF 施加推力，滚轮每档调整 1.2 倍。类时观者斜向推力归一化，类空观者保留各轴分量。静止时可沿视线加速。退出后回到原位置并保持自由视角。</p>
         </details>
         <details class="post-controls" open>
           <summary>后处理</summary>
@@ -220,15 +249,14 @@
           <button id="verify" type="button" disabled>校验 GPU 参数</button>
         </div>
         <p id="verification" role="status" aria-live="polite">等待 GPU 回读</p>
-        <p class="note">原诊断 1 显示当前已启用追踪分支的终止颜色；2 的红通道检查类光条件、绿蓝通道表示局部方向；3 在分离变量下显示计划角向步数 N/(N+128)，RK4 使用 Count/MaxStep；4 只给逃逸到天空的光线上色；6 在画面下半屏乘面积放大率。quality 可直接输入 10 或更高，FOV 支持 0° 与 180° 之间的值。</p>
+        <p class="note">原诊断 1 显示当前已启用追踪分支的终止颜色；2 的红通道检查类光条件，类空观者的绿蓝通道在转色前分别表示接收量为负和接收量的绝对值；3 在分离变量下显示计划角向步数 N/(N+128)，RK4 使用 Count/MaxStep；4 只给逃逸到天空的光线上色；6 在画面下半屏乘面积放大率。quality 可直接输入 10 或更高，FOV 支持 0° 与 180° 之间的值。</p>
         <p class="note">默认参数：质量 1490 万 M☉、自旋 0.998、电荷 0、水平 FOV 80°。启动与重置时，相机会逐渐靠近默认轨道。</p>
         <p class="note" id="input-help">点击画布后，T 切换自由视角。左键 / WASD 绕黑洞转，右键独立摆头，松手后惯性滑停；中键平滑回正，滚轮拉近 / 拉远黑洞，FOV 不变。</p>
         <p class="note" id="touch-help">触屏：单指拖动对应左键，双指同向拖动对应右键，双指捏合对应滚轮。轨道模式下，张开拉近、合拢拉远；可同时缩放和转动视角。</p>
         <p class="note">空间网格沿光线叠加在固定 r 曲面上，随局部拖曳旋转并遮挡背景。模式 1 显示局部频移颜色，模式 2 用青／绿／红区分远处、外视界附近与内视界附近的曲面；内层是否可见由原视界规则决定。时间倍率可暂停或反向网格运动。</p>
         <p class="note">沿 NPGS 类光测地线追踪至 Universe 0 星空。切换「原背景」比较透镜畸变，切换「方向网格」观察临界曲线附近的多重成像。支持静态、落体、速度及四维轨迹观者，吸积盘与喷流可在面板独立开启。背景颜色频移采用 NPGS 映射；关闭可对照贴图原色，背景亮度倍率仅在开启时生效。</p>
-        <p class="note">进入视界、预算耗尽或回转过多停止背景采样，保留已累计的盘、喷流与网格辐射（星空本身也有暗区）；观者无法保持类时速度时按原版输出黑色；紫色表示数值异常。旋转裸奇点允许分离变量光线到达负 r 片。</p>
-        <p class="note" id="observer-status"></p>
-        <p class="note">落体模式改变当地观测标架，不自动移动相机。速度模式默认使用相机移动产生的平滑坐标速度；勾选「指定观者速度」可做固定位置对照，单位为 c。坐标速度是否可用由当地时空度规判断。四维模式将启用时的位置和速度作为初值，随后沿轨迹移动；鼠标调整头部朝向；此时 T 暂停使用，WASD / RF 改为推力控制。时间倍率控制推进，设为 0 可暂停，重置相机重新出发。</p>
+        <p class="note">进入视界、预算耗尽或回转过多停止背景采样，保留已累计的盘、喷流与网格辐射（星空本身也有暗区）；类空观者采用双曲视场，合成后的色相旋转 90°。类光极限和零能接缝处的接收量为零。旋转裸奇点允许分离变量光线到达负 r 片。</p>
+        <p class="note">落体模式改变当地观测标架，不自动移动相机。速度模式默认使用相机移动产生的平滑坐标速度；勾选「指定观者速度」可做固定位置对照，单位为 c。当地度规决定观者为类时或类空。四维模式将启用时的位置和速度作为初值，随后沿轨迹移动；鼠标调整头部朝向；此时 T 暂停使用，WASD / RF 改为推力控制。时间倍率控制推进，设为 0 可暂停，重置相机重新出发。</p>
         <p class="note">默认随窗口调整输出尺寸和画面比例，预计算宽高各为输出的一半。不额外乘 Retina 像素倍率。取消「跟随窗口尺寸」可设置固定宽高。关闭预计算可对照全分辨率追踪；分离变量使用至少 1 倍的质量系数，增大后会加密径向求积和角向积分。空间网格在预计算时缓存交点相位，对可能覆盖网格线的像素重新追踪。关闭「优先分离变量」可对照原积分器。距离用 Rs 归一化，固定相机 Rs 坐标时，单独改变太阳质量不会改变透镜形状。</p>
         <button id="retry" type="button" hidden>重新初始化</button>
       </section>

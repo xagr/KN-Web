@@ -96,88 +96,157 @@ fn LowerIndex(P: vec4<f32>, geo: KerrGeometry) -> vec4<f32> {
     return vec4<f32>(P.xyz, -P.w) + geo.f * dot(geo.l_down, P) * geo.l_down;
 }
 
-// Original observer modes: 0 static, 1 infalling, 2 coordinate velocity,
-// 3 reversed coordinate velocity. A non-timelike velocity returns the native sentinel.
-fn GetObserverMomentum(RayDir: vec3<f32>, X: vec4<f32>, a: f32, Q: f32, fade: f32, r_sign: f32, outgoing: bool, mode: i32, velocity: vec3<f32>) -> vec4<f32> {
-    let geo = ComputeGeometryScalars(X.xyz, a, Q, fade, r_sign, outgoing);
-    let g_tt = -1.0 + geo.f;
-    let time_comp = 1.0 / sqrt(max(1e-9, -g_tt));
-    var U_up = vec4<f32>(0.0, 0.0, 0.0, time_comp);
-    if (mode == 1) {
-        let r = geo.r; let r2 = geo.r2; let a2 = geo.a2;
-        let rho2 = r2+a2*X.y*X.y/(r2+1e-9);
-        let massCharge = 2.0*CONST_M*r-MetricQ2(Q);
-        let xi = sqrt(max(0.0,massCharge*(r2+a2)));
-        let denomPhi = rho2*(massCharge+xi);
-        var uPhi = 0.0;
-        if (abs(denomPhi) > 1e-9) { uPhi = -massCharge*a/denomPhi; }
-        let uR = -xi/max(1e-9,rho2);
-        let invR2A2 = 1.0/(r2+a2);
-        let spatial = vec3<f32>((r*X.x-a*X.z)*invR2A2*uR+X.z*uPhi,
-            (X.y/r)*uR,(r*X.z+a*X.x)*invR2A2*uR-X.x*uPhi);
-        let lDot = dot(geo.l_down.xyz,spatial);
-        let A = -1.0+geo.f; let B = 2.0*geo.f*lDot;
-        let C = dot(spatial,spatial)+geo.f*lDot*lDot+1.0;
-        let sqrtDet = sqrt(max(0.0,B*B-4.0*A*C));
-        var ut: f32;
-        if (abs(A) < 1e-7) { ut = -C/max(1e-19,B); }
-        else if (B < 0.0) { ut = 2.0*C/(-B+sqrtDet); }
-        else { ut = (-B-sqrtDet)/(2.0*A); }
-        U_up = mix(U_up,vec4<f32>(spatial,ut),fade);
-    } else if (mode == 2 || mode == 3) {
-        var v = select(velocity,-velocity,mode == 3);
-        if (any((bitcast<vec3<u32>>(v) & vec3<u32>(0x7f800000u)) == vec3<u32>(0x7f800000u))) { v = vec3<f32>(0); }
-        let V_up = vec4<f32>(v,1);
-        let V_sq = dot(V_up,LowerIndex(V_up,geo));
-        if (V_sq < 0.0) { U_up = V_up*inverseSqrt(-V_sq); }
-        else { return vec4<f32>(114514.0); }
-    }
-    let U_down = LowerIndex(U_up, geo);
-    let m_r = -normalize(X.xyz);
-    var WorldUp = vec3<f32>(0.0, 1.0, 0.0);
-    if (abs(dot(m_r, WorldUp)) > 0.999) { WorldUp = vec3<f32>(1.0, 0.0, 0.0); }
-    let m_phi = normalize(cross(WorldUp, m_r));
-    let m_theta = cross(m_phi, m_r);
-    let k_r = dot(RayDir, m_r);
-    let k_theta = dot(RayDir, m_theta);
-    let k_phi = dot(RayDir, m_phi);
-    var e1 = vec4<f32>(m_r, 0.0);
-    e1 += dot(e1, U_down) * U_up;
-    var e1_d = LowerIndex(e1, geo);
-    let n1 = sqrt(max(1e-9, dot(e1, e1_d)));
-    e1 /= n1; e1_d /= n1;
-    var e2 = vec4<f32>(m_theta, 0.0);
-    e2 += dot(e2, U_down) * U_up;
-    e2 -= dot(e2, e1_d) * e1;
-    var e2_d = LowerIndex(e2, geo);
-    let n2 = sqrt(max(1e-9, dot(e2, e2_d)));
-    e2 /= n2; e2_d /= n2;
-    var e3 = vec4<f32>(m_phi, 0.0);
-    e3 += dot(e3, U_down) * U_up;
-    e3 -= dot(e3, e1_d) * e1;
-    e3 -= dot(e3, e2_d) * e2;
-    let e3_d = LowerIndex(e3, geo);
-    let n3 = sqrt(max(1e-9, dot(e3, e3_d)));
-    e3 /= n3;
-    let P_up = U_up - (k_r * e1 + k_theta * e2 + k_phi * e3);
-    return LowerIndex(P_up, geo);
+// Project on the actual observer U, independently of the orientation of the
+// lens. A photon and its signed receiver projection always share the scale.
+var<private> ReceiverEnergy: f32 = 1.0;
+
+fn CameraViewDirection(uv: vec2f, fov: f32, resolution: vec2f) -> vec3f {
+    if (!SpacelikeCamera()) { return FragUvToDir(uv,fov,resolution); }
+    let screen = (2.0*uv-1.0)*vec2f(1.0,resolution.y/resolution.x)*asinh(fov);
+    let rho = length(screen);
+    if (rho == 0.0) { return vec3f(0,0,-1); }
+    return vec3f(screen*(tanh(rho)/rho),-1.0/cosh(rho));
 }
 
-fn GetInitialMomentum(RayDir: vec3<f32>, X: vec4<f32>, a: f32, Q: f32, fade: f32, r_sign: f32, outgoing: bool) -> vec4<f32> {
-    return GetObserverMomentum(RayDir,X,a,Q,fade,r_sign,outgoing,0,vec3<f32>(0));
+// Ordinary timelike directions use world axes. Spacelike lenses and the
+// transported frame operate on local screen coordinates until projection.
+fn LensDirection(uv: vec2f, size: vec2f) -> vec3f {
+    let local = CameraViewDirection(uv,tan(game.fovRadians*0.5),size);
+    if (SpacelikeCamera() || blackHole.observerMode == -1.0) { return local; }
+    return normalize(local.x*camera.right.xyz+local.y*camera.up.xyz-local.z*camera.forward.xyz);
 }
-// Native mode -1 consumes an externally transported tetrad in its own chart.
-// This kernel does not invent a tetrad or advance the observer's worldline.
-fn GetTetradMomentum(RayDir: vec3<f32>, X: vec4<f32>, a: f32, Q: f32, fade: f32, r_sign: f32,
-    outgoing: bool, cameraOutgoing: bool, U: vec4<f32>, e1: vec4<f32>, e2: vec4<f32>, e3: vec4<f32>) -> vec4<f32> {
-    let v = normalize(RayDir);
-    let up = U+v.x*e1+v.y*e2+v.z*e3;
-    let geo = ComputeGeometryScalars(X.xyz,a,Q,fade,r_sign,cameraOutgoing);
-    var cov = LowerIndex(up,geo);
-    if (outgoing != cameraOutgoing) {
-        cov = transformKerrSchild_YSpin(State(X,cov),r_sign,CONST_M,a,Q,outgoing).P;
+
+fn CausalCameraRay(view: vec3f) -> vec4f {
+    let space = SpacelikeCamera();
+    let screen = select(vec4f(1.0,-view.xy,view.z),vec4f(-view.z,-view.xy,1.0),space);
+    var coeff = camera.view*screen;
+    let scale = camera.projection.z;
+    let s = sign(camera.projection.w);
+    ReceiverEnergy = -s*coeff.x*scale;
+    let axis = camera.boostAxis;
+    if (all(axis == vec4f(0))) { return coeff; }
+
+    // The light-cone midpoint has a null direction but no unit observer.
+    let u = vec4f(1,0,0,0);
+    if (scale == 0.0) {
+        return select(camera.view[0].x,sign(axis.w),space)*(u+axis);
     }
-    return cov;
+    let metric = vec4f(s,1,1,-s);
+    let along = dot(metric*coeff,axis)/(-s);
+    let transverse = coeff-coeff.x*u-along*axis;
+    let norm = max(0.0,dot(metric*transverse,transverse));
+    var plus = 0.5*(coeff.x+along);
+    var minus = 0.5*(coeff.x-along);
+    if (abs(plus)>=abs(minus) && plus!=0.0) { minus = -s*norm/(4.0*plus); }
+    else if (minus!=0.0) { plus = -s*norm/(4.0*minus); }
+    let beta = sqrt(max(0.0,1.0-scale*scale));
+    plus *= 1.0+beta;
+    minus *= scale*scale/(1.0+beta);
+    coeff = plus*(u+axis)+minus*(u-axis)+scale*transverse;
+    let normalization = max(max(abs(coeff.x),abs(coeff.y)),max(abs(coeff.z),abs(coeff.w)));
+    ReceiverEnergy /= normalization;
+    return coeff/normalization;
+}
+
+fn BoostPhotonMomentum(transverse: vec3f, u: f32, h: f32, geo: KerrGeometry) -> vec4f {
+    // Recover the smaller null coefficient from their product, including
+    // nearly axial rays where 1-abs(u) would round to zero.
+    var plus = h+u;
+    var minus = h-u;
+    if (u < 0.0) { plus = dot(transverse,transverse)/minus; }
+    else { minus = dot(transverse,transverse)/plus; }
+    plus *= camera.weights.x;
+    minus *= camera.weights.y;
+    let space = camera.projection.z*transverse+0.5*(plus-minus)*camera.lensAxis.xyz;
+    let p = vec4f(space,0.5*(plus+minus));
+    return vec4f(space,-p.w)+0.5*geo.f*dot(geo.l_down,p)*geo.l_down;
+}
+
+fn FreeFallMomentum(direction: vec3f, x: vec3f, geo: KerrGeometry) -> vec4f {
+    var u: vec4f;
+    if (geo.f<=0.0) {
+        u = vec4f(0,0,0,inverseSqrt(1.0-geo.f));
+    } else {
+        let rr = geo.r2+geo.a2;
+        let mu = x.y/geo.r;
+        let sigma = geo.r2+geo.a2*mu*mu;
+        let speed = sqrt(geo.f*sigma/rr);
+        let gradient = vec3f(geo.r*x.x,rr*mu,geo.r*x.z)/sigma;
+        u = RaiseIndex(vec4f((-speed/(1.0+speed))*gradient,-1),geo);
+    }
+    let local = u+0.5*geo.f*dot(geo.l_down,u)*geo.l_up;
+    let time = vec4f(0,0,0,1)-0.5*geo.f*geo.l_up;
+    let spatial = vec4f(direction,0)-0.5*geo.f*dot(geo.l_down.xyz,direction)*geo.l_up;
+    return LowerIndex(u-spatial-((time+u)/(1.0+local.w))*dot(local.xyz,direction),geo);
+}
+
+fn GetObserverMomentum(view: vec3f, x: vec3f, geo: KerrGeometry, mode: i32) -> vec4f {
+    let scale = camera.projection.z;
+    ReceiverEnergy = scale;
+    if (scale == 0.0) { return vec4f(0); }
+    if (mode == 1) { return FreeFallMomentum(view,x,geo); }
+
+    let n = camera.lensAxis.xyz;
+    let stationary = camera.lensAxis.w != 0.0;
+    if (SpacelikeCamera()) {
+        let d = -camera.forward.xyz;
+        let screen = view.x*camera.right.xyz+view.y*camera.up.xyz;
+        let c = camera.projection.y;
+        let along = dot(screen,n);
+        let h = 1.0-select(along,-along,c<0.0);
+        let u = -view.z*c;
+        ReceiverEnergy = -u*scale;
+        let transverse = cross(n,cross(-h*d-abs(c)*screen,n));
+        if (stationary) {
+            var sum = h+u;
+            if (u<0.0) { sum = dot(transverse,transverse)/(h-u); }
+            let pt = u*camera.weights.y;
+            return vec4f(scale*transverse+(sum*camera.weights.x+pt)*n,pt);
+        }
+        return BoostPhotonMomentum(transverse,u,h,geo);
+    }
+    if (stationary) {
+        let delta = view-n;
+        let transverse = delta-dot(delta,n)*n;
+        let parallel = 0.5*dot(delta,delta)*camera.weights.x-camera.weights.y;
+        return vec4f(parallel*n-scale*transverse,-camera.weights.y);
+    }
+    if (all(n==vec3f(0))) {
+        return vec4f(-view,-1)+0.5*geo.f*(1.0-dot(geo.l_down.xyz,view))*geo.l_down;
+    }
+    return BoostPhotonMomentum(cross(n,cross(-view,n)),-dot(view,n),1.0,geo);
+}
+
+struct ObserverTetrad { U: vec4f, e1: vec4f, e2: vec4f, e3: vec4f, outgoing: bool };
+fn CameraTetrad() -> ObserverTetrad {
+    return ObserverTetrad(camera.observerU,camera.observerE1,camera.observerE2,camera.observerE3,camera.velocity.w>0.5);
+}
+
+fn GetTetradMomentum(coeff: vec4f, geo: KerrGeometry, frame: ObserverTetrad) -> vec4f {
+    var up = mat4x4f(frame.U,frame.e1,frame.e2,frame.e3)*coeff;
+    // Map the physical frame to the faded metric along the principal null
+    // vector. By linearity a single correction suffices after mixing axes.
+    up += 0.5*camera.weights.z*dot(geo.l_down,up)*geo.l_up;
+    return LowerIndex(up,geo);
+}
+
+// Outside the integration sphere the observed direction can differ from the
+// camera axis. Move along the actual photon, keeping P and its receiver scale.
+struct CameraEntry {
+    event: vec4f,
+    escaped: bool,
+    direction: vec3f,
+};
+fn EnterCameraRay(x: vec3f, p: vec4f, geo: KerrGeometry, boundary: f32) -> CameraEntry {
+    let tangent = RaiseIndex(p,geo);
+    let speed = length(tangent.xyz);
+    let ray = -tangent.xyz/speed;
+    let b = dot(x,ray);
+    let closest = x-b*ray;
+    let delta = boundary*boundary-dot(closest,closest);
+    if (b>=0.0 || delta<0.0) { return CameraEntry(vec4f(x,0),true,ray); }
+    let halfChord = sqrt(delta);
+    return CameraEntry(vec4f(closest-halfChord*ray,(b+halfChord)*tangent.w/speed),false,ray);
 }
 
 fn GetDerivativesAnalytic(S: State, a: f32, Q: f32, fade: f32, outgoing: bool, inputGeo: KerrGeometry) -> State {

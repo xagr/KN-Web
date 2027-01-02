@@ -58,3 +58,12 @@ input:disabled { opacity: .5; }
 .post-controls { margin-top: 20px; border-top: 1px solid #354055; padding-top: 16px; }
 .post-controls summary { cursor: pointer; color: #bbd9fc; }
 input[type="checkbox"] { width: 20px; height: 20px; margin: 0; accent-color: #a8d5ff; }
+
+#causal-controls { font-variant-numeric: tabular-nums; }
+#causal-controls dl div { grid-template-columns: 6.2em 1fr; }
+#observer-controls button:disabled { cursor: not-allowed; }
+#cross-light-cone, #bridge-progress { width: 100%; margin-top: 12px; }
+#bridge-progress { accent-color: #a8d5ff; }
+.observer-help, #boost-status, #observer-hint { margin: 8px 0 0; color: #a8bbd8; font-size: 14px; line-height: 1.6; }
+#observer-hint, #reception-hint { color: #ffd595; }
+#observer-hint:empty, #boost-status:empty { display: none; }

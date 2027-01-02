@@ -476,7 +476,7 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
 
                         var P_phi: f32 = - SamplePos.x * Sample_P_cov.z + SamplePos.z * Sample_P_cov.x;
                         var E_emit: f32 = u_t * (iE_obs - AngularVelocity * P_phi);
-                        var FreqRatio: f32 = 1.0 / max(1e-6,select(E_emit,abs(E_emit),CURVED_MEDIA));
+                        let FreqRatio = CameraFrequencyRatio(E_emit,1e-6);
 
                         var DiskTemperature: f32 = pow(DiskTemperatureArgument * pow(1.0 / max(1e-6, PosR), 3.0) * max(1.0 - sqrt(InterRadius / max(1e-6, PosR)), 0.000001), 0.25);
                         var VisionTemperature: f32 = DiskTemperature * pow(FreqRatio, RedShiftColorExponent);
@@ -571,13 +571,7 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
                         SampleColor = vec4<f32>(SampleColor.xyz * (Brightmut * (1.0 + InnerBrightenFac * InnerBrightenRatio)), SampleColor.w);
                         SampleColor.a   *= Darkmut * (1.0 + (1.0 + InnerBrightenFac) * InnerBrightenRatio);
 
-                        if (E_emit < 0.0)
-                        {
-                            var cMax: f32 = max(max(SampleColor.r, SampleColor.g), SampleColor.b);
-                            var cMin: f32 = min(min(SampleColor.r, SampleColor.g), SampleColor.b);
-                            SampleColor = vec4<f32>(vec3<f32>(cMax + cMin) - SampleColor.rgb, SampleColor.w);
-                            if (!whitehole) { SampleColor = vec4<f32>(0.0); }
-                        }
+                        SampleColor = ApplyEmissionSign(SampleColor,E_emit,whitehole);
 
                         if (CURVED_MEDIA) {
                             CurrentResult = TransferDisk(CurrentResult,SampleColor,StepSize,tailRatio,Reddening,Saturation);
@@ -796,7 +790,7 @@ fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_c
                 var U_jet: vec4<f32> = vec4<f32>(U_spatial, Ut);
 
                 var E_emit: f32 = -dot(Sample_P_cov, U_jet);
-                var FreqRatio: f32 = 1.0 / max(1e-6,select(E_emit,abs(E_emit),CURVED_MEDIA));
+                let FreqRatio = CameraFrequencyRatio(E_emit,1e-6);
 
                 var JetTemperature: f32 = min(100000.0 * FreqRatio,100000.0);
                 AccumColor = vec4<f32>(AccumColor.xyz * (KelvinToRgb(JetTemperature)), AccumColor.w);
@@ -804,13 +798,7 @@ fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_c
                 AccumColor *= JetBrightmut * (0.5 + 0.5 * tanh(log(max(1e-6, AccretionRate)) + 1.0));
                 AccumColor.a *= 0.0; // Native jet emits without adding opacity.
 
-                var IsPositiveEnergy: bool = E_emit > 0.0;
-                if (!IsPositiveEnergy)
-                {
-                    var cMax: f32 = max(max(AccumColor.r, AccumColor.g), AccumColor.b);
-                    var cMin: f32 = min(min(AccumColor.r, AccumColor.g), AccumColor.b);
-                    AccumColor = vec4<f32>(vec3<f32>(cMax + cMin) - AccumColor.rgb, AccumColor.w);
-                }
+                AccumColor = ApplyEmissionSign(AccumColor,E_emit,settings.control.z > 0.5);
 
                 if (CURVED_MEDIA) {
                     let light = ReddenedEmission(AccumColor.rgb,CurrentResult.a,JetReddening,JetSaturation);

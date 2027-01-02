@@ -1,4 +1,14 @@
 import { Camera, type CameraMode, type Vec3 } from './camera.ts';
+import type { ObserverTrajectory } from '../physics/observer-trajectory.ts';
+
+interface ObserverActions {
+  toggle?: () => void;
+  scroll?: (notches: number) => void;
+  bridge?: () => void;
+  fovDegrees?: () => number;
+  lens?: () => Pick<ObserverTrajectory, 'bridgeActive' | 'usesSpacelikeView' | 'spacelikeMode' |
+    'spacelikeChart' | 'lookSpacelike' | 'rollSpacelike' | 'resetSpacelikeView'> | undefined;
+}
 
 const MOVEMENT_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyR', 'KeyF', 'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight']);
 
@@ -14,11 +24,11 @@ export class CameraInput {
   private readonly canvas: HTMLCanvasElement;
   private readonly camera: Camera;
   private readonly trajectoryActive: () => boolean;
-  private readonly observerActions: { toggle?: () => void; scroll?: (notches: number) => void };
+  private readonly observerActions: ObserverActions;
 
   constructor(canvas: HTMLCanvasElement, camera: Camera, onModeChange: (mode: CameraMode) => void = () => {},
     trajectoryActive: () => boolean = () => false,
-    observerActions: { toggle?: () => void; scroll?: (notches: number) => void } = {}) {
+    observerActions: ObserverActions = {}) {
     this.canvas = canvas;
     this.camera = camera;
     this.trajectoryActive = trajectoryActive;
@@ -29,6 +39,11 @@ export class CameraInput {
       if (event.code === 'KeyG') {
         event.preventDefault();
         if (!event.repeat) this.observerActions.toggle?.();
+        return;
+      }
+      if (event.code === 'KeyC' && this.trajectoryActive()) {
+        event.preventDefault();
+        if (!event.repeat) this.observerActions.bridge?.();
         return;
       }
       if (event.code === 'KeyT') {
@@ -61,11 +76,13 @@ export class CameraInput {
         event.preventDefault();
         this.clear(false);
         canvas.focus({ preventScroll: true });
-        if (camera.mode === 'orbit') camera.resetSway();
+        const lens = this.lens();
+        if (lens?.usesSpacelikeView && !lens.bridgeActive) lens.resetSpacelikeView(lens.spacelikeChart);
+        else if (camera.mode === 'orbit') camera.resetSway();
         return;
       }
       if ((event.button !== 0 && event.button !== 2) || this.pointer !== null) return;
-      if (event.button === 2 && camera.mode === 'free') return;
+      if (event.button === 2 && camera.mode === 'free' && !this.lens()?.usesSpacelikeView) return;
       event.preventDefault();
       canvas.focus({ preventScroll: true });
       this.pointer = event.pointerId;
@@ -88,8 +105,7 @@ export class CameraInput {
         return;
       }
       const dx = event.clientX - this.lastX, dy = event.clientY - this.lastY;
-      if (this.dragButton === 0 && camera.mode === 'orbit') camera.orbit(dx, dy);
-      else camera.look(dx, dy);
+      this.drag(dx,dy,this.dragButton === 2);
       this.lastX = event.clientX;
       this.lastY = event.clientY;
     }, options);
@@ -128,12 +144,35 @@ export class CameraInput {
     const axis = (positive: string, negative: string) => Number(this.keys.has(positive)) - Number(this.keys.has(negative));
     if (!this.trajectoryActive()) this.camera.move(axis('KeyD', 'KeyA'), axis('KeyR', 'KeyF'), axis('KeyW', 'KeyS'), seconds,
       this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
-    this.camera.roll(axis('KeyE', 'KeyQ'), seconds);
+    const lens = this.lens();
+    if (lens?.bridgeActive) return;
+    const roll = axis('KeyE', 'KeyQ');
+    if (lens?.usesSpacelikeView) {
+      if (roll) lens.rollSpacelike(roll * seconds);
+    } else this.camera.roll(roll, seconds);
     this.camera.update(seconds);
   }
 
   thrustAxes(): Vec3 {
     return [['KeyD','KeyA'],['KeyR','KeyF'],['KeyW','KeyS']].map(([p,n])=>Number(this.keys.has(p))-Number(this.keys.has(n))) as Vec3;
+  }
+
+  private lens() {
+    return this.trajectoryActive() ? this.observerActions.lens?.() : undefined;
+  }
+
+  private drag(dx: number, dy: number, right: boolean): void {
+    if (dx === 0 && dy === 0) return;
+    const lens = this.lens();
+    if (lens?.bridgeActive) return;
+    if (lens?.usesSpacelikeView) {
+      // NPGS uses the window width, independent of the render resolution.
+      const rate = lens.spacelikeMode === 0 ? 2 * Math.PI : 2.2;
+      const sensitivity = rate / Math.max(1,this.canvas.clientWidth) *
+        Math.min(1,(this.observerActions.fovDegrees?.() ?? 10) / 10);
+      lens.lookSpacelike(sensitivity*dx,-sensitivity*dy);
+    } else if (this.camera.mode === 'orbit' && !right) this.camera.orbit(dx,dy);
+    else if (!right || this.camera.mode === 'orbit') this.camera.look(dx,dy);
   }
 
   private scroll(notches: number): void {
@@ -183,13 +222,8 @@ export class CameraInput {
     this.touchGesture = current;
     if (!current || !previous) return;
     const dx = current.x-previous.x, dy = current.y-previous.y;
-    if (this.touches.size === 1) {
-      if (this.camera.mode === 'orbit') this.camera.orbit(dx,dy);
-      else this.camera.look(dx,dy);
-      return;
-    }
-    // Match the right mouse button (inactive in free-flight mode).
-    if (this.camera.mode === 'orbit') this.camera.look(dx,dy);
+    this.drag(dx,dy,this.touches.size === 2);
+    if (this.touches.size === 1) return;
     if (previous.distance >= 8 && current.distance >= 8) {
       // Spread by a factor of two -> half the orbit radius. Reuse the wheel's
       // 1.2-per-notch conversion and its free-flight speed behavior.

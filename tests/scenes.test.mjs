@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { Camera } from '../src/camera/camera.ts';
+import { ObserverTrajectory, observerMetric } from '../src/physics/observer-trajectory.ts';
 import { DEFAULT_PARAMETERS } from '../src/physics/parameters.ts';
 import { gridPhaseBytes, horizonCompanion, needsAntiverse, optionalKey, separatedDiagnostic } from '../src/renderer/optional-scenes.ts';
 import { renderSize } from '../src/renderer/render-size.ts';
@@ -125,4 +126,89 @@ test('binary orbit starts with equal masses at ±8 and ends in one remnant', () 
   assert.deepEqual([...orbit.slice(atZero, atZero + 2)], [-8, 0]);
   assert.ok(orbit[atZero + 3] > 0);
   assert.deepEqual([...orbit.slice(-4)], [0, 0, 0, 0]);
+});
+
+const lensBasis = { position: [0, 0, 40], right: [1, 0, 0], up: [0, 1, 0], forward: [0, 0, -1] };
+const lensFrame = { width: 257, height: 145, time: 0, deltaTime: 0 };
+
+test('ordinary lenses classify the observer in the local metric and retain the null limit', () => {
+  const data = new UniformData();
+  const project = (position, options) => data.update(lensFrame,
+    { ...DEFAULT_PARAMETERS, spin: 0, manualVelocity: true, ...options }, { ...lensBasis, position });
+  project([0, 0, 0.96], { spin: 0.95 });
+  assert.ok(data.spacelike && data.opticalScale > 0);
+  project(outside, { observerMode: 2, velocityZ: -1.5 });
+  assert.ok(data.spacelike && data.sheetCoefficient < 0);
+  const forward = data.camera.slice(52);
+  project(outside, { observerMode: 3, velocityZ: 1.5 });
+  assert.ok(forward.every((v, i) => data.camera[52 + i] === v));
+  project([0, 24, 0], { observerMode: 2, velocityX: 1.5 });
+  assert.ok(data.spacelike && data.sheetCoefficient === 0);
+  project([0, 0, 1000], { observerMode: 2, velocityX: 1 });
+  assert.equal(data.opticalScale, 0);
+  project([0, 0, 1000], { observerMode: 2, velocityX: 1, velocityY: 1e-4 });
+  assert.ok(data.spacelike && Math.abs(data.opticalScale - 1e-4) < 1e-10);
+});
+
+test('G retains a 1.2c initial velocity and changing optical sheets preserves the KS event', () => {
+  const t = new ObserverTrajectory();
+  t.initialize(lensBasis.position, [1.2, 0, 0], 0, 0);
+  const { position, U } = t.frame(lensBasis);
+  const g = observerMetric(position, 0, 0).down;
+  const norm = U.reduce((sum, a, i) => sum + a * g[i].reduce((s, b, j) => s + b * U[j], 0), 0);
+  assert.ok(Math.abs(norm - 1) < 1e-12);
+  assert.equal(Math.fround(U[0] / U[3]), Math.fround(1.2));
+  const data = new UniformData();
+  const p = { ...DEFAULT_PARAMETERS, observerMode: -1, spin: 0, maximalExtension: true };
+  t.lookSpacelike(Math.PI / 2, 0);
+  assert.ok(t.onSeam);
+  assert.equal(t.setSpacelikeMode(1), false);
+  t.resetSpacelikeView(-1);
+  assert.ok(t.setSpacelikeMode(1));
+  const frame = { ...lensFrame, jitter: [0.25, -0.125], tetrad: t.frame(lensBasis) };
+  data.update(frame, p, lensBasis);
+  assert.ok(data.spacelike && data.sheetCoefficient < 0);
+  assert.equal(data.blackHole[13], 1);
+  assert.deepEqual([...data.camera.slice(0, 4)], position);
+
+  const copied = new UniformData(), independent = new UniformData();
+  copied.copyForPrepass(data, prepassFrame(frame));
+  independent.update(prepassFrame(frame), p, lensBasis);
+  assert.deepEqual(copied.expectedReadback(), independent.expectedReadback());
+});
+
+test('crossing the light cone twice at paused simulation time holds the event and central ray', () => {
+  const t = new ObserverTrajectory();
+  t.initialize([0, 0, 90], [0.99, 0, 0], 0, 0);
+  const event = t.state.slice(0, 4);
+  const ray = t.lookRay(lensBasis);
+  for (const sign of [1, -1]) {
+    assert.ok(t.startCausalBridge(0, 0, lensBasis));
+    t.advance(0.5, 0, DEFAULT_PARAMETERS.massSolar, 0, 0);
+    assert.equal(t.currentCausalSign, 0);
+    assert.equal(t.frame(lensBasis).projection[2], 0);
+    t.advance(0.5, 0, DEFAULT_PARAMETERS.massSolar, 0, 0);
+    assert.equal(t.causalSign, sign);
+    assert.equal(t.properTime, 0);
+    assert.deepEqual(t.state.slice(0, 4), event);
+    assert.ok(t.lookRay(lensBasis).every((v, i) => Math.abs(v - ray[i]) < 1e-10));
+  }
+});
+
+test('extremal G camera preserves the subpixel horizon offset for the separated ray frame', () => {
+  const data = new UniformData();
+  const t = new ObserverTrajectory();
+  const p = { ...DEFAULT_PARAMETERS, observerMode: -1, spin: 1, maximalExtension: true };
+  for (const side of [-1, 1]) {
+    t.initialize([0, 0, Math.SQRT1_2 + side * 1e-7], [0.711, 0, 0], 0.5, 0);
+    const tetrad = t.frame(lensBasis);
+    data.update({ ...lensFrame, tetrad, separated: true }, p, lensBasis);
+    assert.equal(data.camera[55], 3);
+    assert.equal(Math.sign(data.camera[87]), side);
+    assert.ok(data.camera.every(Number.isFinite));
+    assert.ok(data.camera.slice(60, 80).some(v => v !== 0));
+    data.update({ ...lensFrame, tetrad, separated: false }, p, lensBasis);
+    assert.equal(data.camera[55], 1);
+    assert.ok(data.camera.slice(60, 80).every(v => v === 0));
+  }
 });

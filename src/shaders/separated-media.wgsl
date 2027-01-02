@@ -34,7 +34,11 @@ fn BeginMedia(uv: vec2f, initial: SeparatedInitial, o: TransportOrbit, unit: f32
     }
     if (DENSE_STAR_ENABLED && emission.starControl.y>0.5) {
         let r = emission.starSurface.x;
-        if (naked || r>horizon) { stream.surface = r; }
+        // A rejected surface must neither truncate the ray nor mask
+        // earlier media. Its co-rotating energy has the sign of P(r).
+        if ((naked || r>horizon) && (MaximalExtensionEnabled() || TransportP(r,o)*ReceiverEnergy >= 0.0)) {
+            stream.surface = r;
+        }
     }
 
     stream.arc = AngularArc(initial.n,initial.w,0);
@@ -280,7 +284,8 @@ fn IntegrateChord(base: vec4f, x0: vec4f, x1: vec4f, energy: f32, flags: u32) ->
     let g = emission.geometry;
     let mat = emission.material;
     let c = emission.color;
-    let settings = RadiationSettings(g,mat,c,emission.effects,emission.jet,emission.control);
+    var settings = RadiationSettings(g,mat,c,emission.effects,emission.jet,emission.control);
+    settings.control.z = f32(MaximalExtensionEnabled());
     var color = base;
     if ((flags & 1u)!=0u) {
         var phase = stream.phase.x;
