@@ -120,8 +120,8 @@ fn CompositeLens(uv: vec2f, textureUv: vec2f, data: PrepassOutput, direction: ve
     }
     if (status < -1.5) { return vec4<f32>(0.38,0.05,0.28,select(1.0,0.0,game.postEnabled > 0.5)); }
     var color = data.volumetric;
-    if (color.a < 0.99 && isSky && abs(status-round(status)) < 0.1) {
-        let invAlpha = 1.0-color.a;
+    let invAlpha = select(1.0-color.a,color.a,CURVED_MEDIA);
+    if (select((color.a < 0.99),(invAlpha > 0.0),CURVED_MEDIA) && isSky && abs(status-round(status)) < 0.1) {
         color += 0.9999999*MapBackground(sky,shift)*vec4<f32>(pow(invAlpha,1.0),pow(invAlpha,1.6),pow(invAlpha,2.5),1);
     }
     return SceneColor(color,select(1.0,shift,blackHole.frequencyShift > 0.5));

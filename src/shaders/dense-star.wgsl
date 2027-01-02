@@ -58,46 +58,54 @@ fn DenseStarColor(base: vec4<f32>, current: State, previous: State, a: f32, Q: f
             pattern = transformKerrSchild_YSpin(State(hit,vec4<f32>(0)),sign,CONST_M,a,Q,true).X;
         }
         let omega = a/(signedR*signedR+a*a);
-        let emissionTime = blackHoleTime+pattern.w;
-        var texturePos = normalize(pattern.xyz);
-        let c = cos(omega*emissionTime);
-        let s = sin(omega*emissionTime);
-        let rotated = mat2x2<f32>(vec2<f32>(c,s),vec2<f32>(-s,c))*texturePos.xz;
-        texturePos = vec3<f32>(rotated.x,texturePos.y,rotated.y)*4.0;
-        let animation = emissionTime*0.01;
-        let noisePos = texturePos+vec3<f32>(sin(animation)*2.0,cos(animation)*2.0,0);
-        let baseTemp = 6000.0*clamp(FbmStandalone(noisePos)*0.2+0.8,0.5,1.5);
         let velocity = vec4<f32>(omega*vec3<f32>(hitPos.z,0,-hitPos.x),1);
         let hitGeo = ComputeGeometryScalars(hitPos,a,Q,1.0,sign,outgoing);
         let normSq = dot(velocity,LowerIndex(velocity,hitGeo));
         let U = velocity/sqrt(max(1e-9,abs(normSq)));
         let emissionEnergy = -dot(hitP,U);
-        let shift = 1.0/max(1e-9,abs(emissionEnergy));
-        var color = KelvinToRgb(baseTemp*pow(shift,settings.surface.z));
-        let redshiftIntensity = pow(shift,settings.surface.w);
-        var intensity = pow(baseTemp/6000.0,settings.surface.y)*redshiftIntensity;
-        if (debug == 5) {
-            let unitPos = normalize(texturePos);
-            color = step(vec3<f32>(0),unitPos)*0.8+0.2;
-            let safeX = select(unitPos.x,1e-9,abs(unitPos.x)<1e-9 && abs(unitPos.z)<1e-9);
-            let phi = atan2(unitPos.z,safeX);
-            let theta = asin(clamp(unitPos.y,-1.0,1.0));
-            let checkerSum = floor(phi*6.0)+floor(theta*6.0);
-            // GLSL mod is floor-based, including negative longitude / latitude.
-            let checker = checkerSum-2.0*floor(checkerSum/2.0);
-            intensity = clamp(checker*0.7+0.3,0.0,1.0)*redshiftIntensity;
-        }
-        var star = vec4<f32>(settings.control.x*color*intensity,1);
-        // NPGS first inverts negative-energy color, then suppresses it when
-        // The runtime Whitehole flag retains native negative-energy emission.
-        if (emissionEnergy < 0.0) {
-            let cMax = max(max(star.r,star.g),star.b);
-            let cMin = min(min(star.r,star.g),star.b);
-            star = vec4<f32>(vec3<f32>(cMax+cMin)-star.rgb,star.a);
-            if (settings.control.z < 0.5) { star = vec4<f32>(0); }
-        }
-        result = vec4<f32>(result.rgb+star.rgb*star.a*(1.0-result.a),result.a+star.a*(1.0-result.a));
+        result = ShadeDenseSurface(result,pattern,omega,emissionEnergy,blackHoleTime,debug,settings);
         if (result.a > 0.99) { break; }
     }
+    return result;
+}
+
+// The separated solver intersects the signed surface directly. Both solvers
+// share the rotating surface, temperature, Doppler response and checkerboard.
+fn ShadeDenseSurface(base: vec4f, pattern: vec4f, omega: f32, emissionEnergy: f32,
+                     blackHoleTime: f32, debug: i32, settings: DenseStarSettings) -> vec4f {
+    var result = base;
+    let emissionTime = blackHoleTime+pattern.w;
+    var texturePos = normalize(pattern.xyz);
+    let c = cos(omega*emissionTime);
+    let s = sin(omega*emissionTime);
+    let rotated = mat2x2<f32>(vec2<f32>(c,s),vec2<f32>(-s,c))*texturePos.xz;
+    texturePos = vec3<f32>(rotated.x,texturePos.y,rotated.y)*4.0;
+    let animation = emissionTime*0.01;
+    let noisePos = texturePos+vec3<f32>(sin(animation)*2.0,cos(animation)*2.0,0);
+    let baseTemp = 6000.0*clamp(FbmStandalone(noisePos)*0.2+0.8,0.5,1.5);
+    let shift = 1.0/max(1e-9,abs(emissionEnergy));
+    var color = KelvinToRgb(baseTemp*pow(shift,settings.surface.z));
+    let redshiftIntensity = pow(shift,settings.surface.w);
+    var intensity = pow(baseTemp/6000.0,settings.surface.y)*redshiftIntensity;
+    if (debug == 5) {
+        let unitPos = normalize(texturePos);
+        color = step(vec3<f32>(0),unitPos)*0.8+0.2;
+        let safeX = select(unitPos.x,1e-9,abs(unitPos.x)<1e-9 && abs(unitPos.z)<1e-9);
+        let phi = atan2(unitPos.z,safeX);
+        let theta = asin(clamp(unitPos.y,-1.0,1.0));
+        let checkerSum = floor(phi*6.0)+floor(theta*6.0);
+        // GLSL mod is floor-based, including negative longitude / latitude.
+        let checker = checkerSum-2.0*floor(checkerSum/2.0);
+        intensity = clamp(checker*0.7+0.3,0.0,1.0)*redshiftIntensity;
+    }
+    var star = vec4<f32>(settings.control.x*color*intensity,1);
+    // NPGS retains inverted negative-energy emission only with Whitehole enabled.
+    if (emissionEnergy < 0.0) {
+        let cMax = max(max(star.r,star.g),star.b);
+        let cMin = min(min(star.r,star.g),star.b);
+        star = vec4<f32>(vec3<f32>(cMax+cMin)-star.rgb,star.a);
+        if (settings.control.z < 0.5) { star = vec4<f32>(0); }
+    }
+    result = vec4<f32>(result.rgb+star.rgb*star.a*(1.0-result.a),result.a+star.a*(1.0-result.a));
     return result;
 }

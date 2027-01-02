@@ -1,6 +1,6 @@
 // NPGS BlackHole_common.glsl:118–208, 355–364, 1496–1857, 2570–2805, 3862–3882.
 // Port the executed DiskColor / JetColor branches (iWhitehole=0/1, iPolarization=0,
-// iUseImageDisk=0). Both modules intentionally share a persistent sampling phase.
+// iUseImageDisk=0). RK4 shares a phase. Separated transport carries one per emitter.
 override RADIATION_ENABLED: bool = true;
 // Preserve dynamic visibility / tracing bounds; specialize disabled shading modules.
 // Defaults keep standalone probes and the reference pipeline unchanged.
@@ -15,6 +15,104 @@ struct RadiationSettings {
     jet: vec4<f32>,      // shift intensity exponent, brightness, saturation, shift max
     control: vec4<f32>,  // disk / jet switches, runtime Whitehole, reserved
 };
+// SingleRadialFade.h. The fade depends on BL radius alone so K is conserved.
+fn RadialFadeAt(r: f32, boundary: f32) -> vec2f {
+    if (r <= 100.0) { return vec2f(1,0); }
+    if (r >= boundary) { return vec2f(0); }
+    let width = boundary - 100.0;
+    let u = (r-100.0)/width;
+    let v = (boundary-r)/width;
+    let u2 = u*u;
+    let v2 = v*v;
+    let tail = v2*v2 + 7.0*u*v2*v + 13.277911376015*u2*v2
+             + 22.129852293358*u2*u*v + 2.523722642619*u2*u2;
+    let slope = -u*v2*(15.444177247971*v2*v + 78.424518602954*u2*v + 7.571167927858*u2*u)/width;
+    return vec2f(v2*v*tail,slope);
+}
+
+// NPGS SeparatedMedia. A fragment owns one curve, valid only while
+// shading its current monotone interval. RK4 retains linear interpolation.
+override CURVED_MEDIA: bool = false;
+struct MaterialCurve {
+    left: vec4f, right: vec4f,
+    relativeRadius: f32, inverseStep: f32,
+    axialExtent: f32, planarExtent: f32, boundary: f32, surfaceTail: bool,
+};
+var<private> materialCurve: MaterialCurve;
+
+fn StreamMaterialPoint(linear: vec4f, u: f32) -> vec4f {
+    let d = 1.0+u*materialCurve.relativeRadius;
+    return linear+(u*(1.0-u)/(d*d))*mix(materialCurve.left,materialCurve.right,u);
+}
+
+fn StreamMaterialCovector(x: vec4f, chord: vec4f, u: f32, pt: f32, r: f32,
+                          a: f32, q: f32, outgoing: bool) -> vec4f {
+    let inv = 1.0/(1.0+u*materialCurve.relativeRadius);
+    let drift = 1.0-u*(2.0+materialCurve.relativeRadius);
+    let c = mix(materialCurve.left,materialCurve.right,u);
+    let dc = materialCurve.right-materialCurve.left;
+    var tangent = materialCurve.inverseStep*(chord+inv*inv*(drift*inv*c+u*(1.0-u)*dc));
+    let fade = RadialFadeAt(r,materialCurve.boundary);
+    if (fade.y != 0.0) {
+        let planar = r/(r*r+a*a);
+        let axis = x.xyz*vec3f(planar,1.0/r,planar);
+        tangent += vec4f((0.5*fade.y*dot(axis,tangent.xyz)/dot(axis,axis))*axis,0);
+    }
+    let geo = ComputeGeometryScalars(x.xyz,a,q,fade.x,1.0,outgoing);
+    return vec4f(LowerIndex(tangent,geo).xyz,pt);
+}
+
+// In the separated media path alpha stores remaining transmission, including
+// in the half-size attachment. Avoid 1 - (1 - T) near opaque boundaries.
+fn MaterialOpaque(color: vec4f) -> bool {
+    return select(color.a>0.99,color.a<=0.0,CURVED_MEDIA);
+}
+
+fn AddMaterialLayer(base: vec4f, rgb: vec3f, alpha: f32) -> vec4f {
+    if (CURVED_MEDIA) {
+        return vec4f(base.rgb+rgb*(alpha*base.a),base.a*(1.0-alpha));
+    }
+    return base+vec4f(rgb,1.0)*(alpha*(1.0-base.a));
+}
+
+fn ReddenedEmission(rgb: vec3f, transmission: f32, reddening: f32, saturation: f32) -> vec3f {
+    let peak = max(rgb.r,max(rgb.g,rgb.b));
+    if (peak<=0.0 || transmission<=0.0) { return vec3f(0); }
+    let power = vec3f(1.0,1.0+2.0*reddening,1.0+5.0*reddening);
+    let weight = (rgb/peak)*pow(vec3f(transmission),power-1.0);
+    let sum = dot(weight,vec3f(1));
+    if (sum==0.0) { return vec3f(0); }
+    var c = weight/sum;
+    if (saturation!=0.0) {
+        c.r *= pow(3.0*c.r,saturation);
+        c.g *= pow(3.0*c.g/dot(c,vec3f(1)),saturation);
+        c.b *= pow(3.0*c.b/dot(c,vec3f(1)),saturation);
+    }
+    return c*(dot(rgb,vec3f(1))*pow(transmission,power.g));
+}
+
+fn TailStepRatio(transmission: f32) -> f32 {
+    if (!CURVED_MEDIA || transmission>=0.01) { return 1.0; }
+    let depth = -log(max(transmission,1e-38));
+    return mix(1.0,16.0,smoothstep(4.605170186,9.210340372,depth));
+}
+
+fn TransferDisk(base: vec4f, layer: vec4f, stepSize: f32, ratio: f32,
+                reddening: f32, saturation: f32) -> vec4f {
+    var rgb = layer.rgb*stepSize;
+    var survival = 1.0-clamp(layer.a*stepSize,0.0,1.0);
+    if (ratio>1.0) {
+        let cell = layer*(stepSize/ratio);
+        let opacity = max(cell.a,0.0);
+        var depth = 0.69314718056+2.0*(opacity-0.5);
+        if (opacity<0.5) { depth = -log(1.0-opacity); }
+        survival = exp(-depth*ratio);
+        let absorption = 1.0-exp(-depth);
+        if (absorption>1e-5) { rgb = cell.rgb*((1.0-survival)/absorption); }
+    }
+    return vec4f(base.rgb+ReddenedEmission(rgb,base.a,reddening,saturation),base.a*survival);
+}
+
 fn FiniteEmissionPosition(p: vec3<f32>) -> bool {
     return all((bitcast<vec3<u32>>(p) & vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u));
 }
@@ -105,6 +203,36 @@ fn GenerateAccretionDiskNoise(Position: vec3<f32>, NoiseStartLevel: f32, NoiseEn
     return log(1.0 + pow(0.1 * NoiseAccumulator, ContrastLevel));
 }
 
+// The thickness and spiral terms span one or two octaves. Their sliding
+// window touches at most three lattice levels, including fractional ends.
+fn ShortDiskNoise(pos: vec3f, start: f32, end: f32, contrast: f32) -> f32 {
+    if (!CURVED_MEDIA) { return GenerateAccretionDiskNoise(pos,start,end,contrast); }
+    let lo = floor(start);
+    let hi = ceil(end)-1.0;
+    let first = PerlinNoise(pow(3.0,lo)*pos);
+    let last = PerlinNoise(pow(3.0,hi)*pos);
+    var value = 10.0*(1.0+0.1*first*(lo+1.0-start));
+    if (lo+1.0<hi) { value *= 1.0+0.1*PerlinNoise(pow(3.0,lo+1.0)*pos); }
+    value *= 1.0+0.1*last*select(0.0,end-hi,hi>lo);
+    return log(1.0+pow(0.1*value,contrast));
+}
+
+// Inner cloud always spans six complete octaves at contrast 80, including
+// the wrapped sample at the seam. Keep the product in octave order and
+// expose the independent 3D reads to Metal without a nested dynamic loop.
+// RK4 uses the original procedural noise and accumulation.
+fn InnerCloudNoise(pos: vec3f) -> f32 {
+    if (!CURVED_MEDIA) { return GenerateAccretionDiskNoise(pos,0.0,6.0,80.0); }
+    var value = 10.0;
+    value *= 1.0 + 0.1 * PerlinNoise(1.0 * pos);
+    value *= 1.0 + 0.1 * PerlinNoise(3.0 * pos);
+    value *= 1.0 + 0.1 * PerlinNoise(9.0 * pos);
+    value *= 1.0 + 0.1 * PerlinNoise(27.0 * pos);
+    value *= 1.0 + 0.1 * PerlinNoise(81.0 * pos);
+    value *= 1.0 + 0.1 * PerlinNoise(243.0 * pos);
+    return log(1.0+pow(0.1*value,80.0));
+}
+
 fn Shape(x: f32, Alpha: f32, Beta: f32) -> f32 {
     var k: f32 = pow(Alpha + Beta, Alpha + Beta) / (pow(Alpha, Alpha) * pow(Beta, Beta));
     return k * pow(x, Alpha) * pow(1.0 - x, Beta);
@@ -137,6 +265,7 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
     var CurrentResult: vec4<f32> = BaseColor;
 
     var MaxDiskHalfHeight: f32 = Thin + max(0.0, Hopper * OuterRadius) + 2.0;
+    if (CURVED_MEDIA) { MaxDiskHalfHeight += materialCurve.axialExtent; }
     if (LastRayPos.y > MaxDiskHalfHeight && RayPos.y > MaxDiskHalfHeight) { return BaseColor; }
     if (LastRayPos.y < -MaxDiskHalfHeight && RayPos.y < -MaxDiskHalfHeight) { return BaseColor; }
 
@@ -146,12 +275,13 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
     var LenSq: f32 = dot(V, V);
     var t_closest: f32 = select(0.0, clamp(-dot(P0, V) / LenSq, 0.0, 1.0), LenSq > 1e-8);
     var ClosestPoint: vec2<f32> = P0 + V * t_closest;
-    if (dot(ClosestPoint, ClosestPoint) > (OuterRadius * 1.1) * (OuterRadius * 1.1)) { return BaseColor; }
+    var reach = OuterRadius * 1.1;
+    if (CURVED_MEDIA) { reach += materialCurve.planarExtent; }
+    if (dot(ClosestPoint, ClosestPoint) > reach * reach) { return BaseColor; }
 
     var StartPos: vec3<f32> = LastRayPos.xyz;
     var EndPos: vec3<f32>   = RayPos.xyz;
     var ChordDelta: vec3<f32> = EndPos - StartPos;
-    var ChordDir: vec3<f32> = select(vec3<f32>(0.0, 1.0, 0.0), normalize(ChordDelta), length(ChordDelta) > 1e-8);
 
     var MidPos: vec3<f32> = 0.5 * (StartPos + EndPos);
     var geo_mid: KerrGeometry;
@@ -171,12 +301,33 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
     var TotalDist: f32 = proper_dist;
     var TraveledDist: f32 = 0.0;
 
+    // Constant proper spacing in [1,12] Rs permits skipping empty slab
+    // cells analytically without losing the fractional phase at entry.
+    var occupied = vec2f(0,TotalDist);
+    var roof = MaxDiskHalfHeight;
+    if (CURVED_MEDIA) {
+        let width = OuterRadius-InterRadius;
+        let rise = 0.291*width+0.184*min(10.0,width);
+        let height = Thin+max(0.0,Hopper*(InterRadius+abs(PhysicalSpinA)-3.0))+Hopper*rise;
+        roof = (max(1e-6,height)+materialCurve.axialExtent)*1.0001;
+        if (!materialCurve.surfaceTail && dot(ClosestPoint,ClosestPoint)>=1.0 &&
+            max(dot(StartPos,StartPos),dot(EndPos,EndPos))<=144.0) {
+            let rho = sqrt(max(dot(P0,P0),dot(P1,P1)));
+            let halfHeight = max(1e-6,Thin+max(0.0,(rho-3.0)*Hopper))
+                           + materialCurve.axialExtent+Hopper*materialCurve.planarExtent;
+            if (ChordDelta.y!=0.0) {
+                let cut = (vec2f(-halfHeight,halfHeight)-StartPos.y)/ChordDelta.y;
+                occupied = clamp(vec2f(min(cut.x,cut.y),max(cut.x,cut.y)),vec2f(0),vec2f(1))*TotalDist;
+            } else if (abs(StartPos.y)>halfHeight) { occupied = vec2f(TotalDist); }
+        }
+    }
+
     var SafetyLoopCount: i32 = 0;
     let MaxLoops: i32 = 114514;
 
     while (TraveledDist < TotalDist && SafetyLoopCount < MaxLoops)
     {
-        if (CurrentResult.a > 0.99) { break; }
+        if (MaterialOpaque(CurrentResult)) { break; }
         SafetyLoopCount++;
 
         var CurrentPos: vec3<f32> = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
@@ -190,57 +341,49 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
         else if ((DistanceToBlackHole) >= 1.0 * SmallStepBoundary) { StepSize *= ((1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0)) * (2.0 * SmallStepBoundary - DistanceToBlackHole) + DistanceToBlackHole * (DistanceToBlackHole - SmallStepBoundary)) / SmallStepBoundary; }
         else { StepSize *= min(1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0), DistanceToBlackHole); }
 
-        StepSize = max(0.01, StepSize);
+        var tailRatio = TailStepRatio(CurrentResult.a);
+        StepSize = max(0.01, StepSize)*tailRatio;
 
         var DistToNextSample: f32 = (*RayMarchPhase) * StepSize;
         var NextTarget: f32 = min(TotalDist, TraveledDist + DistToNextSample);
 
-        var PosPrev: vec3<f32> = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
-        var PosNext: vec3<f32> = mix(StartPos, EndPos, clamp(NextTarget / max(1e-9, TotalDist), 0.0, 1.0));
+        if (CURVED_MEDIA) {
+            let emptyEnd = select(select(TraveledDist,TotalDist,TraveledDist>=occupied.y),
+                                  occupied.x,TraveledDist<occupied.x);
+            if (NextTarget+StepSize<emptyEnd) {
+                let cells = ceil((emptyEnd-NextTarget)/StepSize)-1.0;
+                TraveledDist = NextTarget+cells*StepSize;
+                *RayMarchPhase = 1.0;
+                continue;
+            }
+        }
 
-        var crossed: bool = (PosPrev.y * PosNext.y < 0.0);
-        var shouldSample: bool = false;
-        var SamplePos: vec3<f32> = PosNext;
-        crossed = false; // Native executable disables the thin-plane shortcut.
-
-        if (crossed)
-        {
-            var t_cross: f32 = abs(PosPrev.y) / max(1e-9, abs(PosPrev.y) + abs(PosNext.y));
-            var CPoint: vec3<f32> = mix(PosPrev, PosNext, t_cross);
-
-            SamplePos = CPoint + min(Thin, length(CPoint - PosPrev)) * ChordDir * (-1.0 + 2.0 * RandomStep(10000.0 * (CPoint.zx / OuterRadius), fract(renderTime * 1.0 + 0.5)));
-            shouldSample = true;
-
-            (*RayMarchPhase) = 1.0;
+        // Both versions disable the old thin-plane shortcut.
+        var SamplePos = mix(StartPos,EndPos,clamp(NextTarget/max(1e-9,TotalDist),0.0,1.0));
+        var shouldSample = NextTarget<TotalDist;
+        if (shouldSample) {
+            *RayMarchPhase = 1.0;
             TraveledDist = NextTarget;
-        }
-        else
-        {
-            if (NextTarget < TotalDist)
-            {
-                SamplePos = PosNext;
-                shouldSample = true;
-                (*RayMarchPhase) = 1.0;
-                TraveledDist = NextTarget;
-            }
-            else
-            {
-                var DistanceTraveled: f32 = TotalDist - TraveledDist;
-                (*RayMarchPhase) -= DistanceTraveled / StepSize;
-                if ((*RayMarchPhase) < 0.0) { (*RayMarchPhase) = 0.0; }
-                TraveledDist = TotalDist;
+        } else {
+            *RayMarchPhase = max(0.0,*RayMarchPhase-(TotalDist-TraveledDist)/StepSize);
+            TraveledDist = TotalDist;
+            if (CURVED_MEDIA && materialCurve.surfaceTail) {
+                StepSize *= 1.0-*RayMarchPhase;
+                tailRatio *= 1.0-*RayMarchPhase;
+                shouldSample = StepSize>0.0;
             }
         }
 
-        if (shouldSample)
-        {
+        if (shouldSample && (!CURVED_MEDIA || materialCurve.surfaceTail || abs(SamplePos.y)<=roof)) {
             var TimeInterpolant: f32 = min(1.0, TraveledDist / max(1e-9, TotalDist));
             var CurrentRayTimeLag: f32 = mix(StartTimeLag, EndTimeLag, TimeInterpolant);
 
             var Sample_X: vec4<f32> = vec4<f32>(SamplePos, CurrentRayTimeLag);
             var Sample_P_cov: vec4<f32> = mix(lastiP_cov, iP_cov, TimeInterpolant);
 
-            if (isoutgoing) {
+            if (CURVED_MEDIA) {
+                Sample_X = StreamMaterialPoint(Sample_X,TimeInterpolant);
+            } else if (isoutgoing) {
                 let transformed = transformKerrSchild_YSpin(State(Sample_X, Sample_P_cov), 1.0, 0.5, PhysicalSpinA, PhysicalQ, true);
                 Sample_X = transformed.X; Sample_P_cov = transformed.P;
             }
@@ -263,18 +406,36 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
                 var x: f32 = (PosR - InterRadius) / max(1e-6, OuterRadius - InterRadius);
                 var a_param: f32 = max(1.0, (OuterRadius - InterRadius) / 10.0);
                 var EffectiveRadius: f32 = (-1.0 + sqrt(max(0.0, 1.0 + 4.0 * a_param * a_param * x - 4.0 * x * a_param))) / (2.0 * a_param - 2.0);
-                if(a_param == 1.0) { EffectiveRadius = x; }
+                if (CURVED_MEDIA) {
+                    EffectiveRadius = 2.0*a_param*x/(1.0+sqrt(1.0+4.0*a_param*(a_param-1.0)*x));
+                } else if(a_param == 1.0) { EffectiveRadius = x; }
 
                 var DenAndThiFactor: f32 = Shape(EffectiveRadius, 0.9, 1.5);
                 var ThicknessCap: f32 = max(1e-6, GeometricThin * DenAndThiFactor);
                 if (abs(PosY) < max(ThicknessCap, InnerCloudBound)) {
+                    if (CURVED_MEDIA) {
+                        Sample_P_cov = StreamMaterialCovector(Sample_X,RayPos-LastRayPos,TimeInterpolant,
+                                                             iP_cov.w,PosR,PhysicalSpinA,PhysicalQ,isoutgoing);
+                        if (isoutgoing) {
+                            // Outgoing -> ingoing adds the KS primitive used by TransportShift.
+                            let converted = transformKerrSchild_YSpin(State(Sample_X,Sample_P_cov),1.0,
+                                                                        CONST_M,PhysicalSpinA,PhysicalQ,false);
+                            Sample_X = converted.X;
+                            Sample_P_cov = converted.P;
+                            SamplePos = Sample_X.xyz;
+                            EmissionTime = blackHoleTime + Sample_X.w;
+                        }
+                    }
                     var geo_emit: KerrGeometry;
                     geo_emit = ComputeGeometryScalars(SamplePos, PhysicalSpinA, PhysicalQ, 1.0, 1.0, false);
                     var Sample_P_up: vec4<f32> = RaiseIndex(Sample_P_cov, geo_emit);
                     var local_Dir: vec3<f32> = normalize(Sample_P_up.xyz);
                     var RotPosR_ForThick: f32 = PosR + 0.25 / 3.0 * EmissionTime;
                     var PosLogTheta_ForThick: f32 = Vec2ToTheta(SamplePos.zx, vec2<f32>(cos(-2.0 * log(max(1e-6, PosR))), sin(-2.0 * log(max(1e-6, PosR)))));
-                    var ThickNoise: f32 = GenerateAccretionDiskNoise(vec3<f32>(1.5 * PosLogTheta_ForThick, RotPosR_ForThick, 0.0), -0.7 + NoiseLevel, 1.3 + NoiseLevel, 80.0);
+                    var ThickNoise = 0.0;
+                    if (!CURVED_MEDIA || GeometricThin<3.0) {
+                        ThickNoise = ShortDiskNoise(vec3<f32>(1.5 * PosLogTheta_ForThick, RotPosR_ForThick, 0.0), -0.7 + NoiseLevel, 1.3 + NoiseLevel, 80.0);
+                    }
                     var PerturbedThickness: f32 = max(1e-6, GeometricThin * DenAndThiFactor * (0.4 + 0.6 * clamp(GeometricThin - 0.5, 0.0, 2.5) / 2.5 + (1.0 - (0.4 + 0.6 * clamp(GeometricThin - 0.5, 0.0, 2.5) / 2.5)) * SoftSaturate(ThickNoise)));
 
                     if ((abs(PosY) < PerturbedThickness) || (abs(PosY) < InnerCloudBound))
@@ -309,7 +470,7 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
 
                         var P_phi: f32 = - SamplePos.x * Sample_P_cov.z + SamplePos.z * Sample_P_cov.x;
                         var E_emit: f32 = u_t * (iE_obs - AngularVelocity * P_phi);
-                        var FreqRatio: f32 = 1.0 / max(1e-6, E_emit);
+                        var FreqRatio: f32 = 1.0 / max(1e-6,select(E_emit,abs(E_emit),CURVED_MEDIA));
 
                         var DiskTemperature: f32 = pow(DiskTemperatureArgument * pow(1.0 / max(1e-6, PosR), 3.0) * max(1.0 - sqrt(InterRadius / max(1e-6, PosR)), 0.000001), 0.25);
                         var VisionTemperature: f32 = DiskTemperature * pow(FreqRatio, RedShiftColorExponent);
@@ -325,19 +486,19 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
                             var Levelmut: f32 = 0.91 * log(1.0 + (0.06 / 0.91 * max(0.0, min(1000.0, PosR) - 10.0)));
                             var Conmut: f32 = 80.0 * log(1.0 + (0.1 * 0.06 * max(0.0, min(1000000.0, PosR) - 10.0)));
 
-                            SampleColor = vec4<f32>(GenerateAccretionDiskNoise(vec3<f32>(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * PosTheta), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut));
+                            SampleColor = vec4<f32>(ShortDiskNoise(vec3<f32>(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * PosTheta), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut));
 
                             if(PosTheta + kPi < 0.1 * kPi) {
                                 SampleColor *= (PosTheta + kPi) / (0.1 * kPi);
-                                SampleColor += (1.0 - ((PosTheta + kPi) / (0.1 * kPi))) * vec4<f32>(GenerateAccretionDiskNoise(vec3<f32>(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * (PosTheta + 2.0 * kPi)), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut));
+                                SampleColor += (1.0 - ((PosTheta + kPi) / (0.1 * kPi))) * vec4<f32>(ShortDiskNoise(vec3<f32>(0.1 * RotPosR, 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * (PosTheta + 2.0 * kPi)), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 4.0 - Levelmut, 80.0 - Conmut));
                             }
 
                             if(PosR > max(0.15379 * OuterRadius, 0.15379 * 64.0)) {
                                 var TimeShiftedRadiusTerm: f32 = PosR * (4.65114e-6) - 0.1 / 3.0 * EmissionTime;
-                                var Spir: f32 = (GenerateAccretionDiskNoise(vec3<f32>(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * PosLogarithmicTheta), 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * PosLogarithmicTheta), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut));
+                                var Spir: f32 = (ShortDiskNoise(vec3<f32>(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * PosLogarithmicTheta), 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * PosLogarithmicTheta), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut));
                                 if(PosLogarithmicTheta + kPi < 0.1 * kPi) {
                                     Spir *= (PosLogarithmicTheta + kPi) / (0.1 * kPi);
-                                    Spir += (1.0 - ((PosLogarithmicTheta + kPi) / (0.1 * kPi))) * (GenerateAccretionDiskNoise(vec3<f32>(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * (PosLogarithmicTheta + 2.0 * kPi)), 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * (PosLogarithmicTheta + 2.0 * kPi)), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut));
+                                    Spir += (1.0 - ((PosLogarithmicTheta + kPi) / (0.1 * kPi))) * (ShortDiskNoise(vec3<f32>(0.1 * (TimeShiftedRadiusTerm - 0.08 * OuterRadius * (PosLogarithmicTheta + 2.0 * kPi)), 0.1 * PosY, 0.02 * pow(OuterRadius, 0.7) * (PosLogarithmicTheta + 2.0 * kPi)), NoiseLevel + 2.0 - Levelmut, NoiseLevel + 3.0 - Levelmut, 80.0 - Conmut));
                                 }
                                 SampleColor *= (mix(1.0, clamp(0.7 * Spir * 1.5 - 0.5, 0.0, 3.0), 0.5 + 0.5 * max(-1.0, 1.0 - exp(-1.5 * 0.1 * (100.0 * PosR / max(OuterRadius, 64.0) - 20.0)))));
                             }
@@ -363,14 +524,14 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
                         {
                             var DustIntensity: f32 = max(1.0 - pow(PosY / (GeometricThin * max(1.0 - 5.0 * pow(InterCloudEffectiveRadius, 2.0), 0.0001)), 2.0), 0.0);
                             if (DustIntensity > 0.0) {
-                                var DustNoise: f32 = GenerateAccretionDiskNoise(vec3<f32>(1.5 * fract((1.5 * PosThetaForInnerCloud + InnerCloudTimePhase) / 2.0 / kPi) * 2.0 * kPi, PosR, PosY), 0.0, 6.0, 80.0);
+                                var DustNoise: f32 = InnerCloudNoise(vec3<f32>(1.5 * fract((1.5 * PosThetaForInnerCloud + InnerCloudTimePhase) / 2.0 / kPi) * 2.0 * kPi, PosR, PosY));
 
                                 var BlendWidth: f32 = 0.1 * kPi;
                                 if (PosThetaForInnerCloud + kPi < BlendWidth) {
                                     var BlendFactor: f32 = (PosThetaForInnerCloud + kPi) / BlendWidth;
 
                                     var WrappedTheta: f32 = PosThetaForInnerCloud + 2.0 * kPi;
-                                    var DustNoiseWrapped: f32 = GenerateAccretionDiskNoise(vec3<f32>(1.5 * fract((1.5 * WrappedTheta + InnerCloudTimePhase) / 2.0 / kPi) * 2.0 * kPi, PosR, PosY), 0.0, 6.0, 80.0);
+                                    var DustNoiseWrapped: f32 = InnerCloudNoise(vec3<f32>(1.5 * fract((1.5 * WrappedTheta + InnerCloudTimePhase) / 2.0 / kPi) * 2.0 * kPi, PosR, PosY));
 
                                     DustNoise = mix(DustNoiseWrapped, DustNoise, BlendFactor);
                                 }
@@ -412,6 +573,10 @@ fn DiskColorExtended(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f
                             if (!whitehole) { SampleColor = vec4<f32>(0.0); }
                         }
 
+                        if (CURVED_MEDIA) {
+                            CurrentResult = TransferDisk(CurrentResult,SampleColor,StepSize,tailRatio,Reddening,Saturation);
+                            continue;
+                        }
                         var StepColor: vec4<f32> = SampleColor * StepSize;
 
                         var aR: f32 = 1.0 + Reddening * (1.0 - 1.0);
@@ -472,14 +637,14 @@ fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_c
     var MaxR_XZ: f32 = max(R_Start, R_End);
     var MaxY: f32    = max(abs(StartPos.y), abs(RayPos.y));
 
-    if (MaxR_XZ > OuterRadius * 1.5 && MaxY < OuterRadius) { return BaseColor; }
+    if (!CURVED_MEDIA && MaxR_XZ > OuterRadius * 1.5 && MaxY < OuterRadius) { return BaseColor; }
 
     var SafetyLoopCount: i32 = 0;
     let MaxLoops: i32 = 114514;
 
     while (TraveledDist < TotalDist && SafetyLoopCount < MaxLoops)
     {
-        if (CurrentResult.a > 0.99) { break; }
+        if (MaterialOpaque(CurrentResult)) { break; }
         SafetyLoopCount++;
 
         var CurrentPos: vec3<f32> = mix(StartPos, EndPos, clamp(TraveledDist / max(1e-9, TotalDist), 0.0, 1.0));
@@ -493,7 +658,8 @@ fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_c
         else if ((DistanceToBlackHole) >= 1.0 * SmallStepBoundary) { StepSize *= ((1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0)) * (2.0 * SmallStepBoundary - DistanceToBlackHole) + DistanceToBlackHole * (DistanceToBlackHole - SmallStepBoundary)) / SmallStepBoundary; }
         else { StepSize *= min(1.0 + 0.25 * max(DistanceToBlackHole - 12.0, 0.0), DistanceToBlackHole); }
 
-        StepSize = max(0.01, StepSize);
+        var tailRatio = TailStepRatio(CurrentResult.a);
+        StepSize = max(0.01, StepSize)*tailRatio;
 
         var DistToNextSample: f32 = (*RayMarchPhase) * StepSize;
         var NextTarget: f32 = min(TotalDist, TraveledDist + DistToNextSample);
@@ -523,7 +689,9 @@ fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_c
             var Sample_X: vec4<f32> = vec4<f32>(OrigSamplePos, CurrentRayTimeLag);
             var Sample_P_cov: vec4<f32> = mix(lastiP_cov, iP_cov, TimeInterpolant);
 
-            if (isoutgoing) {
+            if (CURVED_MEDIA) {
+                Sample_X = StreamMaterialPoint(Sample_X,TimeInterpolant);
+            } else if (isoutgoing) {
                 let transformed = transformKerrSchild_YSpin(State(Sample_X, Sample_P_cov), 1.0, 0.5, PhysicalSpinA, PhysicalQ, true);
                 Sample_X = transformed.X; Sample_P_cov = transformed.P;
             }
@@ -542,6 +710,19 @@ fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_c
             var Wid: f32 = abs(PosY);
             if (Rho < 1.3 * InterRadius + 0.25 * Wid && Rho > 0.7 * InterRadius + 0.15 * Wid && PosR < 30.0 * InterRadius)
             {
+                if (CURVED_MEDIA) {
+                    Sample_P_cov = StreamMaterialCovector(Sample_X,RayPos-LastRayPos,TimeInterpolant,
+                                                         iP_cov.w,PosR,PhysicalSpinA,PhysicalQ,isoutgoing);
+                    if (isoutgoing) {
+                        // Outgoing -> ingoing adds the KS primitive used by TransportShift.
+                        let converted = transformKerrSchild_YSpin(State(Sample_X,Sample_P_cov),1.0,
+                                                                    CONST_M,PhysicalSpinA,PhysicalQ,false);
+                        Sample_X = converted.X;
+                        Sample_P_cov = converted.P;
+                        SamplePos = Sample_X.xyz;
+                        EmissionTime = blackHoleTime + Sample_X.w;
+                    }
+                }
                 InJet = true;
                 var InnerTheta: f32 = 2.0 * GetKeplerianAngularVelocity(InterRadius, 1.0, PhysicalSpinA, PhysicalQ) * (EmissionTime - 1.0 / 0.8 * abs(PosY));
                 var ShapeVal: f32 = 1.0 / max(1e-9, (InterRadius + 0.2 * Wid));
@@ -605,7 +786,7 @@ fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_c
                 var U_jet: vec4<f32> = vec4<f32>(U_spatial, Ut);
 
                 var E_emit: f32 = -dot(Sample_P_cov, U_jet);
-                var FreqRatio: f32 = 1.0 / max(1e-6, E_emit);
+                var FreqRatio: f32 = 1.0 / max(1e-6,select(E_emit,abs(E_emit),CURVED_MEDIA));
 
                 var JetTemperature: f32 = min(100000.0 * FreqRatio,100000.0);
                 AccumColor = vec4<f32>(AccumColor.xyz * (KelvinToRgb(JetTemperature)), AccumColor.w);
@@ -621,6 +802,11 @@ fn JetColor(BaseColor: vec4<f32>, RayPos: vec4<f32>, LastRayPos: vec4<f32>, iP_c
                     AccumColor = vec4<f32>(vec3<f32>(cMax + cMin) - AccumColor.rgb, AccumColor.w);
                 }
 
+                if (CURVED_MEDIA) {
+                    let light = ReddenedEmission(AccumColor.rgb,CurrentResult.a,JetReddening,JetSaturation);
+                    CurrentResult += vec4f(light,0);
+                    continue;
+                }
                 var aR: f32 = 1.0 + JetReddening * (1.0 - 1.0);
                 var aG: f32 = 1.0 + JetReddening * (3.0 - 1.0);
                 var aB: f32 = 1.0 + JetReddening * (6.0 - 1.0);

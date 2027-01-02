@@ -13,7 +13,7 @@ fn GridChartShift(r: f32, o: SeparatedOrbit) -> vec2f {
                  log((x-gap)*(x+gap))+(0.5-o.q2)*primitive);
 }
 
-fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
+fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
     let mode = i32(blackHole.observerMode);
     let ray = StartSeparated(camera.position.xyz,direction,blackHole.spin,blackHole.charge,mode,camera.velocity.xyz);
     var result = ray.result;

@@ -10,7 +10,7 @@ const TRACE_INVALID: u32 = 255u;
 struct TraceResult {
     direction: vec3<f32>, status: u32,
     steps: u32, nullError: f32,
-    accumulated: vec4<f32>, // premultiplied radiation / grid emission and opacity
+    accumulated: vec4<f32>, // premultiplied emission and opacity (remaining transmission for CURVED_MEDIA)
     energy: f32, // -P_cov.w, normalized observer photon energy is 1
 };
 
@@ -257,7 +257,6 @@ fn TraceSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32
         if (horizonStop) { return result; }
         if (!naked && termination != -1.0 && geo.r < termination) { return result; }
     }
-    return result;
 }
 
 fn TraceEmissionRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, charge: f32, quality: f32, mode: i32, velocity: vec3<f32>, frame: ObserverTetrad, gridMode: i32, gridTime: f32, debug: i32, settings: RadiationSettings, massSolar: f32, rayUv: vec2<f32>, renderTime: f32) -> TraceResult {

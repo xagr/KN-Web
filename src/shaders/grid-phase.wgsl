@@ -56,18 +56,25 @@ fn DrawGridEvent(base: vec4f, n: vec3f, r: f32, time: f32, a: f32, q2: f32,
         color = KelvinToRgb(6500.0*shift)*min(1.5*pow(shift,4.0),20.0);
     }
     let alpha = intensity*select(0.5,0.8,colored);
-    return base+vec4f(color,1.0)*(alpha*(1.0-base.a));
+    return AddMaterialLayer(base,color,alpha);
 }
 
 // Use the same full-size pixel centers and TAA offset in both passes.
 // Form the jittered pixel before division to avoid subpixel drift at the ring.
-fn GridScreenDirection(pixel: vec2u, scale: f32) -> vec3f {
+fn GridScreenRay(pixel: vec2u, scale: f32) -> TraceResult {
     let size = scale*game.resolution;
     let center = vec2f(pixel)+0.5;
     let uv = (vec2f(center.x,size.y-center.y)+scale*vec2f(camera.right.w,camera.up.w))/size;
     let local = FragUvToDir(uv,tan(game.fovRadians*0.5),size);
-    if (blackHole.observerMode == -1.0) { return local; }
-    return normalize(local.x*camera.right.xyz+local.y*camera.up.xyz-local.z*camera.forward.xyz);
+    var direction = local;
+    if (blackHole.observerMode != -1.0) {
+        direction = normalize(local.x*camera.right.xyz+local.y*camera.up.xyz-local.z*camera.forward.xyz);
+    }
+    let ray = TraceSeparatedGrid(direction,uv);
+    if (DIAGNOSTICS_ENABLED) {
+        return PackDiagnostic(ray,i32(DiagnosticMode()),f32(ray.steps)+128.0,blackHole.backShiftMax);
+    }
+    return ray;
 }
 @fragment
 fn fs_grid_prepass(input: VertexOutput) -> PrepassOutput {
@@ -75,7 +82,7 @@ fn fs_grid_prepass(input: VertexOutput) -> PrepassOutput {
     let stride = max(1u,u32(game.resolution.x));
     let index = pixel.y*stride+pixel.x;
     if (blackHole.spatialGrid > 0.0 && index < arrayLength(&gridPhases)) { phasePixel = index; }
-    let ray = TraceSeparatedGrid(GridScreenDirection(2u*pixel,2.0));
+    let ray = GridScreenRay(2u*pixel,2.0);
     if (blackHole.spatialGrid > 0.0 && index < arrayLength(&gridPhases)) { gridPhases[index].count = phaseCount; }
     return EncodeTrace(ray);
 }
@@ -121,6 +128,7 @@ fn GridSample(pixel: vec2u, data: ptr<function,PrepassOutput>) -> bool {
     let coords = array<vec2u,4>(base,base+select(vec2u(0,1),vec2u(1,0),offset.x==1u),
                                  base+vec2u(0,1),base+vec2u(1,1));
     let corners = 1u << (offset.x+offset.y);
+    if (DIAGNOSTICS_ENABLED && DiagnosticMode() == 6.0 && corners > 1u) { return false; }
     var ids = vec4u(0);
     var samples: array<vec4f,4>;
     var distortion = vec3f(0);
@@ -146,7 +154,7 @@ fn fs_grid_composite(input: VertexOutput) -> @location(0) vec4f {
     let uv = input.position.xy/game.resolution;
     var data: PrepassOutput;
     if (blackHole.fullTrace > 0.5 || !GridSample(vec2u(input.position.xy),&data)) {
-        data = EncodeTrace(TraceSeparatedGrid(GridScreenDirection(vec2u(input.position.xy),1.0)));
+        data = EncodeTrace(GridScreenRay(vec2u(input.position.xy),1.0));
     }
     let shift = length(data.distortion.xyz);
     return CompositeLens(input.uv,uv,data,data.distortion.xyz/(shift+1e-9),shift);

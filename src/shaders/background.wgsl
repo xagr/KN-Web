@@ -4,6 +4,7 @@
 @group(1) @binding(4) var antiverse1: texture_cube<f32>;
 @group(1) @binding(5) var universe2: texture_cube<f32>;
 @group(1) @binding(6) var antiverse2: texture_cube<f32>;
+override SIGNED_SKY: bool = false;
 fn CurrentBackgroundStatus() -> f32 {
     let sign = blackHole.extension.y*select(1.0,-1.0,blackHole.massSolar < 0.0);
     return select(1.0,select(2.0,1.0,sign > 0.0),MaximalExtensionEnabled());
@@ -20,8 +21,9 @@ fn SampleSceneBackground(direction: vec3<f32>, status: f32) -> vec4<f32> {
     // Sample in reconverged control flow: each ray may select a different sheet.
     // Implicit cube derivatives preserve NPGS LOD; the sampler clamps to [0,1].
     let positive0 = textureSample(background,backgroundSampler,direction);
-    if (!MaximalExtensionEnabled()) { return positive0; }
+    if (!MaximalExtensionEnabled() && !SIGNED_SKY) { return positive0; }
     let negative0 = textureSample(antiverse0,backgroundSampler,direction);
+    if (!MaximalExtensionEnabled()) { return select(positive0,negative0,round(status)==2.0); }
     let positive1 = textureSample(universe1,backgroundSampler,direction);
     let negative1 = textureSample(antiverse1,backgroundSampler,direction);
     let positive2 = textureSample(universe2,backgroundSampler,direction);

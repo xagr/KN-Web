@@ -215,5 +215,4 @@ fn TraceExtendedSceneRay(origin: vec3<f32>, direction: vec3<f32>, spin: f32, cha
         }
         if (result.accumulated.a > 0.99) { result.steps = count; result.status = TRACE_OPAQUE; return FinalizeExtended(result,currentSign,universeOffset,naked); }
     }
-    return FinalizeExtended(result,currentSign,universeOffset,naked);
 }

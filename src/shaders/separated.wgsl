@@ -20,19 +20,17 @@ struct SeparatedOrbit {
     root: f32, derivative: f32, critical: f32, minimum: f32,
 };
 
-// SingleRadialFade.h. The fade depends on BL radius alone so K is conserved.
+fn SeparatedBoundary() -> f32 {
+    if (!CURVED_MEDIA) { return TRACE_BOUNDARY; }
+    var radius = TRACE_BOUNDARY;
+    if (emission.control.x > 0.5) { radius = max(radius,emission.geometry.y+1.0); }
+    if (emission.control.y > 0.5) { radius = max(radius,30.0*emission.geometry.x+1.0); }
+    if (emission.starControl.y > 0.5) { radius = max(radius,abs(emission.starSurface.x)+1.0); }
+    return radius;
+}
+
 fn RadialFade(r: f32) -> vec2f {
-    if (r <= 100.0) { return vec2f(1,0); }
-    if (r >= TRACE_BOUNDARY) { return vec2f(0); }
-    let width = TRACE_BOUNDARY - 100.0;
-    let u = (r-100.0)/width;
-    let v = (TRACE_BOUNDARY-r)/width;
-    let u2 = u*u;
-    let v2 = v*v;
-    let tail = v2*v2 + 7.0*u*v2*v + 13.277911376015*u2*v2
-             + 22.129852293358*u2*u*v + 2.523722642619*u2*u2;
-    let slope = -u*v2*(15.444177247971*v2*v + 78.424518602954*u2*v + 7.571167927858*u2*u)/width;
-    return vec2f(v2*v*tail,slope);
+    return RadialFadeAt(r,SeparatedBoundary());
 }
 
 // Solve barriers with the unscaled constants returned by Pair arithmetic.
@@ -273,6 +271,21 @@ fn AngularSteps(gamma: f32, speed: f32, quality: f32) -> i32 {
     return max(40,i32(ceil(requested)));
 }
 
+fn AngularStep(start: AngularArc, h: f32, a2: f32, norm: f32) -> AngularArc {
+    var n = start.n;
+    var w = start.w;
+    var polar = start.polar;
+    let k1 = AngularAcceleration(n,a2,norm);
+    let midpoint = n+0.5*h*w+0.125*h*h*k1;
+    let k2 = AngularAcceleration(midpoint,a2,norm);
+    let end = n+h*w+0.5*h*h*k2;
+    let k3 = AngularAcceleration(end,a2,norm);
+    polar += (h/6.0)*(n.y*n.y+4.0*midpoint.y*midpoint.y+end.y*end.y);
+    n += h*w+(h*h/6.0)*(k1+2.0*k2);
+    w += (h/6.0)*(k1+4.0*k2+k3);
+    return AngularArc(n,w,polar);
+}
+
 fn AdvanceAngular(n0: vec3f, w0: vec3f, gamma: f32, a: f32, quality: f32) -> AngularArc {
     if (!SeparatedFinite(vec4f(w0,gamma))) { return AngularArc(); }
     var polar = 0.0;
@@ -292,14 +305,10 @@ fn AdvanceAngular(n0: vec3f, w0: vec3f, gamma: f32, a: f32, quality: f32) -> Ang
         if (count==0) { return AngularArc(); }
         let h = gamma/f32(count);
         for (var i=0; i<count; i++) {
-            let k1 = AngularAcceleration(n,a2,norm);
-            let midpoint = n+0.5*h*w+0.125*h*h*k1;
-            let k2 = AngularAcceleration(midpoint,a2,norm);
-            let end = n+h*w+0.5*h*h*k2;
-            let k3 = AngularAcceleration(end,a2,norm);
-            polar += (h/6.0)*(n.y*n.y+4.0*midpoint.y*midpoint.y+end.y*end.y);
-            n += h*w+(h*h/6.0)*(k1+2.0*k2);
-            w += (h/6.0)*(k1+4.0*k2+k3);
+            let next = AngularStep(AngularArc(n,w,polar),h,a2,norm);
+            n = next.n;
+            w = next.w;
+            polar = next.polar;
         }
     }
     if (!SeparatedFinite(vec4f(n,polar)) || !SeparatedFinite(vec4f(w,0))) { return AngularArc(); }

@@ -56,7 +56,7 @@ fn TransportBounds(r: f32, o: TransportOrbit) -> TransportInterval {
             count += 3;
         }
     }
-    var bounds = TransportInterval(-TRACE_BOUNDARY,TRACE_BOUNDARY,0,0);
+    var bounds = TransportInterval(-SeparatedBoundary(),SeparatedBoundary(),0,0);
     var lower = -1e30;
     var upper = 1e30;
     for (var i=0; i<count; i++) {
@@ -137,6 +137,24 @@ fn TransportParameter(r: f32, m: TransportMap) -> f32 {
     return asinh(sqrt(max(0.0,m.side*(r-m.root)/m.scale)));
 }
 
+// Apply the same analytic root residue and chart primitive to intermediate
+// Gauss prefixes and to the exact segment endpoint.
+fn TransportPrefix(ra: f32, rb: f32, partial: vec3f, branch: f32, chart: f32,
+                   far: bool, residue: bool, m: TransportMap, p0: f32, o: TransportOrbit) -> vec3f {
+    let rt = m.root;
+    var value = partial;
+    if (residue) {
+        let ua = sqrt(abs(ra-rt)*m.slope);
+        let ub = sqrt(abs(rb-rt)*m.slope);
+        let extra = -2.0*o.k*abs(log((abs(p0)+ub)/(abs(p0)+ua)))/(branch*m.slope);
+        value += extra*vec3f(0,o.a,rt*rt+o.a*o.a);
+    }
+
+    if (!far && o.a != 0.0) { value.y += chart*(atan2(o.a,rb)-atan2(o.a,ra)); }
+    value.z -= chart*(rb-ra);
+    return value;
+}
+
 // Past-directed gamma is always nonpositive. A positive sentinel propagates
 // quadrature failure to the caller without entering the angular integrator.
 const INVALID_SEGMENT = vec3f(1,0,0);
@@ -144,7 +162,8 @@ const INVALID_SEGMENT = vec3f(1,0,0);
 // One panel sequence for Mino time, azimuth and KS time. Choose the
 // regular chart separately on each interval of constant sign(P).
 fn TransportSegment(ra: f32, rb: f32, branch: f32, far: bool, m: TransportMap,
-                    o: TransportOrbit, detail: f32, rotating: bool) -> vec3f {
+                    o: TransportOrbit, detail: f32, rotating: bool, prefix: vec3f,
+                    volume: bool, color: ptr<function,vec4f>) -> vec3f {
     if (!(m.scale>0.0)) { return INVALID_SEGMENT; }
     let direction = sign(rb-ra);
     let start = TransportParameter(ra,m);
@@ -168,6 +187,25 @@ fn TransportSegment(ra: f32, rb: f32, branch: f32, far: bool, m: TransportMap,
     let farOffset = select(0.0,o.l,rotating);
     let residue = !far && m.side != 0.0 && branch*p0 > 0.0 &&
                   p0*p0 < 0.0625*m.slope*m.scale;
+    let chart = select(branch*direction,1.0,far);
+    // Retain only the panel boundaries that intersect the material range.
+    // Keep shading outside the quadrature loop so Metal can retire its live
+    // sums, root coefficients and residue state before sampling the disk.
+    var points: array<vec4f,9>;
+    var count = 0;
+    var first = 0;
+    var last = 0;
+    var stride = 1;
+    if (CURVED_MEDIA && volume && h!=0.0) {
+        let left = clamp(ra,stream.range.x,stream.range.y);
+        let right = clamp(rb,stream.range.x,stream.range.y);
+        first = clamp(i32(floor((TransportParameter(left,m)-start)/h)),0,panels-1);
+        last = clamp(i32(ceil((TransportParameter(right,m)-start)/h)),first+1,panels);
+        let weak = !far && m.side>0.0 && rt>=2.25 && abs(o.a)+sqrt(abs(o.q2))<rt/3.0;
+        let budget = select(select(8,4,far),select(4,2,rt>=5.0),weak);
+        stride = (last-first+budget-1)/budget;
+        if (first==0) { points[0] = vec4f(ra,prefix); count = 1; }
+    }
     var sum = vec3f(0);
     var comp = vec3f(0);
     for (var i=0; i<panels; i++) {
@@ -225,18 +263,28 @@ fn TransportSegment(ra: f32, rb: f32, branch: f32, far: bool, m: TransportMap,
             comp = (next-sum)-term;
             sum = next;
         }
+        let boundary = i+1;
+        if (CURVED_MEDIA && boundary>=first && boundary<=last &&
+            (boundary==last || (boundary-first)%stride==0)) {
+            var radius = rb;
+            if (i+1<panels) {
+                let sh = sinh(start+f32(i+1)*h);
+                radius = select(m.center+m.scale*sh,rt+m.side*m.scale*sh*sh,m.side!=0.0);
+                radius = clamp(radius,min(ra,rb),max(ra,rb));
+            }
+            let delta = TransportPrefix(ra,radius,-0.5*abs(h)*sum,branch,chart,far,residue,m,p0,o);
+            points[count] = vec4f(radius,prefix+delta);
+            count++;
+        }
     }
-    var value = -0.5*abs(h)*sum;
-    if (residue) {
-        let ua = sqrt(abs(ra-rt)*m.slope);
-        let ub = sqrt(abs(rb-rt)*m.slope);
-        let extra = -2.0*o.k*abs(log((abs(p0)+ub)/(abs(p0)+ua)))/(branch*m.slope);
-        value += extra*vec3f(0,o.a,rt*rt+o.a*o.a);
+    if (CURVED_MEDIA) {
+        for (var i=1; i<count; i++) {
+            *color = ReadMedia(*color,points[i-1],points[i],chart,direction,m,o);
+            if (stream.failed || !SeparatedFinite(*color)) { return INVALID_SEGMENT; }
+            if (MaterialOpaque(*color)) { break; }
+        }
     }
-    let chart = select(branch*direction,1.0,far);
-    if (!far && o.a != 0.0) { value.y += chart*(atan2(o.a,rb)-atan2(o.a,ra)); }
-    value.z -= chart*(rb-ra);
-    return value;
+    return TransportPrefix(ra,rb,-0.5*abs(h)*sum,branch,chart,far,residue,m,p0,o);
 }
 
 // y = cos(theta), y'² = Carter + delta*y² − (aE)²*y⁴.
@@ -307,12 +355,14 @@ fn TransportDisk(base: vec4f, n: vec3f, a: f32, energy: f32, tag: u32, colored: 
         color = KelvinToRgb(6500.0*shift)*min(2.0*pow(shift,4.0),30.0);
     }
     let alpha = intensity*select(0.5,0.8,colored);
-    return base+vec4f(color,1.0)*(alpha*(1.0-base.a));
+    return AddMaterialLayer(base,color,alpha);
 }
 
-fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
+fn TraceSeparatedGrid(direction: vec3f, uv: vec2f) -> TraceResult {
     var result = TraceResult(vec3f(0),TRACE_STOPPED,0u,0.0,vec4f(0),1.0);
+    if (CURVED_MEDIA) { result.accumulated.a = 1.0; }
     let extended = MaximalExtensionEnabled();
+    let debug = select(0,i32(DiagnosticMode()),DIAGNOSTICS_ENABLED);
     let a = blackHole.spin*CONST_M;
     let q = blackHole.charge*CONST_M;
     let q2 = MetricQ2(q);
@@ -325,8 +375,8 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
     var outgoing = mode == -1 && camera.velocity.w > 0.5;
     var x = camera.position.xyz;
     var integral = vec3f(0);
-    var offset = select(0,1,extended && KerrSchildRadius(x,a,sheet)<inner);
-    if (length(x) > TRACE_BOUNDARY) {
+    var offset = select(0,1,extended && !naked && KerrSchildRadius(x,a,sheet)<inner);
+    if (length(x) > SeparatedBoundary()) {
         var world = direction;
         if (mode == -1) {
             world = -normalize((camera.observerU+direction.x*camera.observerE1+
@@ -334,7 +384,7 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
         }
         let b = dot(x,world);
         let closest = x-b*world;
-        let d = (TRACE_BOUNDARY-1.0)*(TRACE_BOUNDARY-1.0)-dot(closest,closest);
+        let d = (SeparatedBoundary()-1.0)*(SeparatedBoundary()-1.0)-dot(closest,closest);
         if (b >= 0.0 || d < 0.0) {
             result.direction = world;
             result.status = TRACE_ESCAPED;
@@ -367,7 +417,12 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
     let geo = ComputeGeometryScalars(x,a,q,fade,sheet,outgoing);
     if (all(p==vec4f(114514)) || (mode==0 && geo.f >= 1.0)) {
         result.status = TRACE_OPAQUE;
-        result.accumulated.a = 1.0;
+        result.accumulated.a = select(1.0,0.0,CURVED_MEDIA);
+        return result;
+    }
+    if (debug==2) {
+        result.accumulated = vec4f(DebugInitialMomentum(p,vec4f(x,0),mode,sheet,a,q,fade,outgoing,camera.velocity.xyz),1);
+        result.status = TRACE_OPAQUE;
         return result;
     }
     // Same pre-projection as NPGS RestoreCameraConstants for transported tetrads.
@@ -407,35 +462,39 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
         if (slope==0.0) { return result; }
         dir = sign(slope);
     }
+    if (CURVED_MEDIA) { BeginMedia(uv,initial,o,unit,outer,naked); }
+    let content = CURVED_MEDIA && (stream.disk || stream.jet || stream.surface!=0.0);
     let bounds = TransportBounds(r0,o);
     let lower = bounds.lower;
     let upper = bounds.upper;
-    let hasLower = lower > -TRACE_BOUNDARY;
-    let hasUpper = upper < TRACE_BOUNDARY;
+    let hasLower = lower > -SeparatedBoundary();
+    let hasUpper = upper < SeparatedBoundary();
     let bounded = hasLower && hasUpper;
     let grid = blackHole.spatialGrid > 0.0;
     let colored = blackHole.spatialGrid == 2.0;
-    if (bounded && !grid) { return result; }
+    if (bounded && !grid && !content && debug!=3) { return result; }
     if (lower==upper) { return result; }
     let middle = 0.5*(lower+upper);
     // Stop a finite interval at re-entry into the starting causal region.
     let region = extended && !naked && lower<=inner && upper>=outer;
     let returnDir = select(select(dir,-1.0,r0<=inner),1.0,r0>=outer);
     let returnR = select(inner,outer,returnDir>0.0);
-    var stop = 0.0;
+    // With extension off, the next horizon stops a ray. A naked rotating
+    // solution can still cross the regular part of the r=0 disk.
+    var stop = select(-SeparatedBoundary(),0.0,a==0.0 && !extended);
     if (!extended && !naked) {
         if (r0>outer) { stop = outer; }
-        else if (r0>inner) { stop = max(inner,0.0); }
+        else if (r0>inner) { stop = inner; }
     }
     // Sky-only rays reaching the positive-sheet boundary have no more
     // events. Skip integrating a segment whose endpoint cannot be read.
-    if (!grid && !extended && (hasUpper || (dir<0.0 && lower<=stop))) { return result; }
+    if (!grid && !content && debug==0 && !extended && stop>=0.0 && (hasUpper || (dir<0.0 && lower<=stop))) { return result; }
     var zero = 0.0;
     if (e != 0.0) { zero = sqrt(max(0.0,a*o.shiftedL/e)); }
     // Tag bit 0 marks wide shells, bit 1 selects the red/magenta palette.
     let shells = array<f32,6>(1.06*outer,select(20.0,70.0,colored),0.94*inner,
                               select(-3.0,-70.0,colored),0.0,-10.0);
-    if (bounded) {
+    if (bounded && !content && debug!=3) {
         // A narrow bound interval can collapse to neighbouring f32 values.
         // If it contains no surface there is no visible event to integrate.
         var visible = false;
@@ -448,19 +507,19 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
     // delta = (aE)² − L² − Carter = B.
     let delta = o.b;
     let frequency = PolarFrequency(ae*ae,delta,initial.carter,n0.y);
-    let rotating = frequency>0.0;
+    let rotating = !CURVED_MEDIA && frequency>0.0;
     var arc = AngularArc(n0,w0,0);
     var chart = select(1.0,-1.0,outgoing);
     var r = r0;
     var turns = 0u;
-    // At most two turns before re-entry. Each monotone leg visits at
-    // most six cuts, six surfaces and one endpoint, all in strict order.
+    // Per monotone leg: six chart/map cuts, six grid shells, inner horizon,
+    // r=0, surface, and endpoint. At most two turns before re-entry.
     for (var event=0; ; event++) {
-        if (event>=3*(6+6+1)) { return InvalidSeparatedRay(); }
+        if (event>=3*(6+6+4)) { return InvalidSeparatedRay(); }
         let end = select(lower,upper,dir>0.0);
         var next = end;
         var terminate = false;
-        if (!extended && dir<0.0 && end<=stop) { next = stop; terminate = true; }
+        if (!extended && stop > -SeparatedBoundary() && dir<0.0 && end<=stop) { next = stop; terminate = true; }
         if (bounded && region && turns>0u && dir==returnDir && dir*(returnR-r)>=0.0) {
             next = returnR;
             terminate = true;
@@ -481,11 +540,26 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
             let cut = cuts[i];
             if (dir*(cut-r)>0.0 && dir*(cut-next)<0.0) { next = cut; terminate = false; }
         }
+        // Split at an actual change of material universe or sign. Samples
+        // on either side always use a single radial branch and KS chart.
+        if (content) {
+            if (extended && !naked && dir<0.0 && r>inner && next<inner) {
+                next = inner;
+                terminate = false;
+            }
+            if (r*next<0.0) { next = 0.0; terminate = false; }
+            let surface = stream.surface;
+            if (surface!=0.0 && dir*(surface-r)>0.0 && dir*(surface-next)<=0.0 &&
+                MediaUniverse(offset) && (extended || TransportP(surface,o)>=0.0)) {
+                next = surface;
+                terminate = true;
+            }
+        }
         var hit = -1;
         if (grid) {
             for (var i=0; i<6; i++) {
                 if ((i==0 && naked && colored) || (i==2 && (naked || inner==0.0)) ||
-                    (i==4 && (a==0.0 || !extended || end==0.0)) || (i==5 && colored)) { continue; }
+                    (i==4 && (a==0.0 || end==0.0)) || (i==5 && colored)) { continue; }
                 let shell = shells[i];
                 if (dir*(shell-r)>0.0 && dir*(shell-next)<=0.0) {
                     if (next != shell) { terminate = false; }
@@ -496,7 +570,7 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
         }
         // At a double zero the affine integral diverges. All intervening
         // radius queries have already been consumed.
-        if (next==end && abs(end)<TRACE_BOUNDARY && TransportPotential(end,o).y==0.0) { break; }
+        if (next==end && abs(end)<SeparatedBoundary() && TransportPotential(end,o).y==0.0) { break; }
         if (next != r) {
             let mid = 0.5*(r+next);
             let far = abs(mid)>100.0;
@@ -514,16 +588,31 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
                 width = bounds.width;
             }
             let mapping = TransportMapFor(root,side,center,width,o);
-            let segment = TransportSegment(r,next,branch,far,mapping,o,detail,rotating);
+            let volume = CURVED_MEDIA && debug!=3 && MediaUniverse(offset) &&
+                         min(r,next)<stream.range.y && max(r,next)>stream.range.x;
+            var color = result.accumulated;
+            let segment = TransportSegment(r,next,branch,far,mapping,o,detail,rotating,integral,volume,&color);
             if (segment.x>0.0) { return InvalidSeparatedRay(); }
+            result.accumulated = color;
+            if (MaterialOpaque(color)) { result.status = TRACE_OPAQUE; return result; }
             integral += segment;
             if (!SeparatedFinite(vec4f(integral,0))) { return InvalidSeparatedRay(); }
         }
-        if (extended && dir<0.0 && next<=inner) { offset = 1; }
+        let surfaceHit = content && terminate && next==stream.surface && stream.surface!=0.0 &&
+                           MediaUniverse(offset) && (extended || TransportP(next,o)>=0.0);
+        if (extended && !naked && dir<0.0 && r>inner && next<=inner) { offset++; }
         r = next;
-        let escape = abs(r)==TRACE_BOUNDARY;
-        if (hit>=0 || escape) {
-            if (rotating) {
+        let escape = abs(r)==SeparatedBoundary();
+        if (debug==3) {
+            let count = AngularSteps(integral.x,sqrt(dot(w0,w0)+ae*ae),detail);
+            if (count==0) { return InvalidSeparatedRay(); }
+            result.steps = select(0u,u32(count),a!=0.0 || grid || content);
+            if (escape || terminate) { return result; }
+        } else if (hit>=0 || surfaceHit || escape) {
+            if (CURVED_MEDIA) {
+                arc = StreamAngular(integral.x,o);
+                if (stream.failed) { return InvalidSeparatedRay(); }
+            } else if (rotating) {
                 let count = AngularSteps(integral.x,frequency,detail);
                 if (count==0) { return InvalidSeparatedRay(); }
                 arc = EquatorialArc(arc.n,arc.w,integral.x,ae*ae,delta,o.l,count);
@@ -531,12 +620,20 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
                 arc = AdvanceAngular(arc.n,arc.w,integral.x,ae,detail);
             }
             if (all(arc.n==vec3f(0))) { return InvalidSeparatedRay(); }
-            integral.x = 0.0;
-            integral.z += a*ae*arc.polar;
-            var readout = integral.yz;
+            var readout = integral.yz+vec2f(0,a*ae*arc.polar);
+            if (!CURVED_MEDIA) {
+                integral.x = 0.0;
+                integral.z = readout.y;
+            }
             if (chart<0.0) { readout += 2.0*TransportShift(r,r==end,o); }
             if (!SeparatedFinite(vec4f(readout,0,0))) { return InvalidSeparatedRay(); }
             let n = normalize(TransportRotate(arc.n,readout.x));
+            if (surfaceHit) {
+                result.accumulated = ReadDenseSurface(result.accumulated,n,readout.y,o);
+                if (!SeparatedFinite(result.accumulated)) { return InvalidSeparatedRay(); }
+                result.status = TRACE_OPAQUE;
+                return result;
+            }
             if (escape) {
                 var w = TransportRotate(arc.w,readout.x);
                 w -= dot(n,w)*n;
@@ -558,7 +655,7 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
                 result.accumulated = DrawGridEvent(result.accumulated,n,r,readout.y,a,q2,result.energy,unit*o.l,tag,colored);
             }
             if (!SeparatedFinite(result.accumulated)) { return InvalidSeparatedRay(); }
-            if (result.accumulated.a>0.99) { result.status = TRACE_OPAQUE; return result; }
+            if (MaterialOpaque(result.accumulated)) { result.status = TRACE_OPAQUE; return result; }
         }
         if (terminate) { break; }
         if (r==end) {
@@ -566,6 +663,10 @@ fn TraceSeparatedGrid(direction: vec3f) -> TraceResult {
             if (bounded && !region && turns>=2u) { break; }
             dir = -dir;
         }
+    }
+    if (debug==1) {
+        result.accumulated = AddMaterialLayer(result.accumulated,vec3f(0,0.3,0.3),1.0);
+        result.status = TRACE_OPAQUE;
     }
     return result;
 }

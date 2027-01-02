@@ -14,6 +14,8 @@ export class Background {
   private readonly mipShader: string;
   private readonly loading = new AbortController();
   private extensionPromise?: Promise<void>;
+  private antiPromise?: Promise<void>;
+  private antiSky?: GPUTexture;
   private baseSky?: GPUTexture;
   private extensionLoaded = false;
   private readonly abort = (): void => { this.loading.abort(); };
@@ -70,6 +72,16 @@ export class Background {
 
   get extensionReady(): boolean { return this.extensionLoaded; }
 
+  get antiverseReady(): boolean { return !!this.antiSky; }
+
+  ensureAntiverse(): Promise<void> {
+    if (this.extensionPromise) return this.extensionPromise;
+    return this.antiPromise ??= this.loadExtension(()=>{},true).catch(error => {
+      this.antiPromise = undefined;
+      throw error;
+    });
+  }
+
   ensureExtension(onProgress: (count: number) => void = () => {}): Promise<void> {
     // Concurrent toggles share the same request; completed textures stay cached.
     if (!this.extensionPromise) {
@@ -81,10 +93,11 @@ export class Background {
     return this.extensionPromise;
   }
 
-  private async loadExtension(onProgress: (count: number) => void): Promise<void> {
+  private async loadExtension(onProgress: (count: number) => void, antiOnly = false): Promise<void> {
+    if (!antiOnly && this.antiPromise) await this.antiPromise;
     const signal = this.loading.signal;
     signal.throwIfAborted();
-    const names = SKYBOX_NAMES.slice(1);
+    const names = antiOnly ? SKYBOX_NAMES.slice(1,2) : SKYBOX_NAMES.slice(this.antiSky ? 2 : 1);
     const faces = await loadUniverseFaces(this.baseUrl,this.device.limits.maxTextureDimension2D,
       signal,onProgress,names);
     const firstTexture = this.textures.length;
@@ -100,8 +113,11 @@ export class Background {
         if (error) throw new Error(`星空 GPU 上传失败：${error.message}`);
       }
       signal.throwIfAborted();
-      this.createGroup('sky',[this.baseSky!,...skies]);
-      this.extensionLoaded = true;
+      const anti = this.antiSky ?? skies[0];
+      const other = antiOnly ? Array(4).fill(this.baseSky!) : this.antiSky ? skies : skies.slice(1);
+      this.createGroup('sky',[this.baseSky!,anti,...other]);
+      this.antiSky = anti;
+      this.extensionLoaded = !antiOnly;
     } catch (error) {
       this.textures.splice(firstTexture).forEach(texture => texture.destroy());
       throw error;

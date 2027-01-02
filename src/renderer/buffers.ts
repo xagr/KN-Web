@@ -28,10 +28,10 @@ export class UniformBuffers {
     });
   }
 
-  withExtras(layout: GPUBindGroupLayout, ...extras: GPUBuffer[]): GPUBindGroup {
-    const buffers = [...this.buffers,...extras];
+  withExtras(layout: GPUBindGroupLayout, ...extras: GPUBindingResource[]): GPUBindGroup {
+    const resources = [...this.buffers.map(buffer=>({buffer})),...extras];
     return this.device.createBindGroup({ layout,
-      entries: buffers.map((buffer,binding) => ({ binding, resource: { buffer } })),
+      entries: resources.map((resource,binding) => ({ binding, resource })),
     });
   }
 

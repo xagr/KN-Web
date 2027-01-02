@@ -1,8 +1,31 @@
+import { SparseTrace } from './sparse.ts';
 import { metricCharge, type Parameters } from '../physics/parameters.ts';
+import { radiationMask } from './radiation-variants.ts';
 import { packSystem } from '../physics/multiple.ts';
 import { UNIFORM_SIZES } from './uniform-layout.ts';
 import type { UniformBuffers } from './buffers.ts';
-import type { ScenePasses } from './scene-passes.ts';
+import { MEDIA_GROUP_SIZE, type MediaPrepass, type ScenePasses } from './scene-passes.ts';
+
+function horizonParameters(p: Parameters) {
+  // Use the uniform precision for the extremal boundary.
+  const f = Math.fround;
+  const a = f(p.spin/2), q = f(metricCharge(p)/2);
+  const gap = 0.25 - f(f(a*a) + (p.imaginaryCharge ? -f(q*q) : f(q*q)));
+  return { a,q,gap };
+}
+
+// Without maximal extension only a rotating naked solution, or an observer
+// already inside the inner horizon, can see the opposite side of the disk.
+export function needsAntiverse(p: Parameters, position: readonly number[]) {
+  if (p.scene !== 'single' || !p.separated || p.maximalExtension || p.background !== 'sky' ||
+      (p.debugView !== 3 && p.debugView !== 4)) return false;
+  const { a,gap } = horizonParameters(p);
+  if (a === 0) return false;
+  if (gap < 0) return true;
+  const inner = 0.5-Math.sqrt(gap);
+  const [x,y,z] = position;
+  return inner > 0 && (x*x+z*z)/(inner*inner+a*a)+y*y/(inner*inner) <= 1;
+}
 
 function separatedKey(p: Parameters, transport: boolean): string {
   const method = transport ? 'separated-transport' : p.spatialGrid > 0 ? 'separated-grid' : 'separated';
@@ -12,7 +35,7 @@ function separatedKey(p: Parameters, transport: boolean): string {
 // Precompile the other side of the horizon with the selected pipeline.
 // Extended and transported cameras already use one pipeline on both sides.
 export function horizonCompanion(p: Parameters, key: string): string {
-  if (!key.startsWith('separated') || p.maximalExtension || p.observerMode === -1) return '';
+  if (!key.startsWith('separated') || key.startsWith('separated-media') || p.maximalExtension || p.observerMode === -1) return '';
   return separatedKey(p,!key.startsWith('separated-transport'));
 }
 
@@ -20,12 +43,16 @@ export function horizonCompanion(p: Parameters, key: string): string {
 // The general solver plans both radial branches and supports transported frames.
 export function optionalKey(p: Parameters, position?: readonly number[]): string {
   if (p.scene !== 'single') return p.scene;
-  if (p.separated && position && p.debugView === 3 && !p.nativeDebug &&
-      !p.diskEnabled && !p.jetEnabled && !p.denseStarEnabled) {
-    // Use the uniform precision for the extremal boundary.
-    const f = Math.fround;
-    const a = f(p.spin/2), q = f(metricCharge(p)/2);
-    const gap = 0.25 - f(f(a*a) + (p.imaginaryCharge ? -f(q*q) : f(q*q)));
+  if (p.separated && position && (p.debugView === 3 || p.debugView === 4)) {
+    // A single signed-r solver covers both sides of the horizon. Only compile
+    // material combinations actually requested, with one dynamic diagnostic path.
+    const mask = radiationMask(p);
+    const diagnostic = p.debugView === 4 || p.nativeDebug !== 0;
+    if (mask || diagnostic) {
+      const variant = diagnostic ? 'debug' : p.specializeRadiation ? mask : 7;
+      return `separated-media-${variant}${p.imaginaryCharge ? '-imaginary' : ''}`;
+    }
+    const { a,q,gap } = horizonParameters(p);
     if (!p.maximalExtension && p.observerMode !== -1 && gap >= 0 && Math.abs(a) <= 0.5 && Math.abs(q) <= 0.5) {
       const outer = 0.5 + Math.sqrt(gap);
       const [x,y,z] = position;
@@ -35,6 +62,10 @@ export function optionalKey(p: Parameters, position?: readonly number[]): string
     }
     return separatedKey(p,true);
   }
+  return hamiltonKey(p);
+}
+
+export function hamiltonKey(p: Parameters): string {
   return p.imaginaryCharge ? `imaginary:${p.spatialGrid}` : '';
 }
 
@@ -49,10 +80,17 @@ export function gridPhaseBytes(width: number, height: number, limit: number, cap
 // Each optional path is published only after both lens passes are ready.
 // Ordinary single-hole frames need neither the worldline nor extra bindings.
 export class OptionalScene {
-  private grid?: { capacity: number; layout: GPUBindGroupLayout; full: UniformBuffers; half: UniformBuffers };
+  private grid?: { noise: GPUBindingResource[]; capacity: number; layout: GPUBindGroupLayout; full: UniformBuffers; half: UniformBuffers };
   private phases?: GPUBuffer;
   private system?: GPUBuffer;
   private orbit?: GPUBuffer;
+  private compute?: MediaPrepass;
+  private computeWarning = '';
+
+  prepassWarning(p: Parameters): string {
+    return p.prepass && p.spatialGrid <= 0 ? this.computeWarning : '';
+  }
+
   private prepass!: GPURenderPipeline;
   private composite!: GPURenderPipeline;
   private full!: GPUBindGroup;
@@ -62,10 +100,11 @@ export class OptionalScene {
   private time?: number;
 
   static async create(key: string, device: GPUDevice, full: UniformBuffers, half: UniformBuffers,
-    background: GPUBindGroupLayout, passes: ScenePasses, source: (screen?: string) => string,
+    background: GPUBindGroupLayout, passes: ScenePasses, source: (screen?: string, noiseLut?: boolean) => string,
     signal: AbortSignal, baseUrl: string): Promise<OptionalScene> {
     const scene = new OptionalScene();
     try {
+      const computeMedia = key === 'separated-media-1' || key === 'separated-media-3';
       const binary = key === 'binary';
       const multi = binary || key === 'multiple';
       let layout = full.layout;
@@ -88,8 +127,8 @@ export class OptionalScene {
         scene.system = device.createBuffer({ size:144, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         scene.orbit = device.createBuffer({ size:orbit.byteLength, usage:GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(scene.orbit,0,orbit);
-        scene.full = full.withExtras(layout,scene.system,scene.orbit);
-        scene.half = half.withExtras(layout,scene.system,scene.orbit);
+        scene.full = full.withExtras(layout,{buffer:scene.system},{buffer:scene.orbit});
+        scene.half = half.withExtras(layout,{buffer:scene.system},{buffer:scene.orbit});
       } else {
         if (key.startsWith('separated')) {
           const [pair,shader] = await Promise.all([
@@ -97,25 +136,38 @@ export class OptionalScene {
             import('../shaders/separated.wgsl?raw'),
           ]);
           let screen = pair.default+'\n'+shader.default;
-          const transport = key.startsWith('separated-transport');
+          const media = key.startsWith('separated-media');
+          const debug = key.startsWith('separated-media-debug');
+          const mask = debug ? 7 : media ? Number(key.split('-')[2]) : 0;
+          const transport = media || key.startsWith('separated-transport');
           if (transport || key.startsWith('separated-grid')) {
             const capacity = transport ? 8 : 4;
-            const [phases,grid] = await Promise.all([
+            const [phases,grid,readout,noise] = await Promise.all([
               import('../shaders/grid-phase.wgsl?raw'),
               transport ? import('../shaders/separated-transport.wgsl?raw') : import('../shaders/separated-grid.wgsl?raw'),
+              transport ? import('../shaders/separated-media.wgsl?raw') : undefined,
+              media ? import('../shaders/separated-noise.wgsl?raw') : undefined,
             ]);
-            screen += '\nconst PHASE_CAPACITY = '+capacity+';\n'+phases.default+'\n'+grid.default;
+            screen += '\nconst PHASE_CAPACITY = '+capacity+';\n'+phases.default+'\n'+grid.default+'\n'+(readout?.default ?? '');
+            const visibility = GPUShaderStage.FRAGMENT | (computeMedia ? GPUShaderStage.COMPUTE : 0);
             layout = device.createBindGroupLayout({ entries: [
               ...UNIFORM_SIZES.map((minBindingSize,binding) => ({
-                binding, visibility: GPUShaderStage.FRAGMENT, buffer: { minBindingSize },
+                binding, visibility, buffer: { minBindingSize },
               })),
-              { binding:4, visibility:GPUShaderStage.FRAGMENT, buffer:{ type:'storage' } },
+              { binding:4, visibility, buffer:{ type:'storage' } },
+              ...(noise ? [
+                { binding:5, visibility, texture:{ viewDimension:'3d' as const } },
+                { binding:6, visibility, sampler:{} },
+              ] : []),
             ] });
-            scene.grid = { capacity,layout,full,half };
+            scene.grid = { capacity,layout,full,half,noise:noise ? passes.materialNoise() : [] };
+            if (noise) screen += '\n'+noise.default;
           }
-          code = source(screen);
+          code = source(screen,media);
           constants = { IMAGINARY_CHARGE:Number(key.endsWith('-imaginary')),
-            MAXIMAL_EXTENSION_MODE:Number(transport), DIAGNOSTICS_ENABLED:0, RADIATION_ENABLED:0 };
+            SIGNED_SKY:Number(transport), MAXIMAL_EXTENSION_MODE:Number(transport), DIAGNOSTICS_ENABLED:Number(debug), RADIATION_ENABLED:Number(media),
+            CURVED_MEDIA:Number(media), DISK_ENABLED:mask & 1, JET_ENABLED:(mask >> 1) & 1,
+            DENSE_STAR_ENABLED:(mask >> 2) & 1 };
         } else {
           code = source();
           constants = { IMAGINARY_CHARGE:1, SPATIAL_GRID_MODE:Number(key.split(':')[1]) };
@@ -123,23 +175,56 @@ export class OptionalScene {
         scene.full = full.bindGroup;
         scene.half = half.bindGroup;
       }
-      const module = device.createShaderModule({ label:key,code });
-      const info = await module.getCompilationInfo();
-      const errors = info.messages.filter(m=>m.type==='error');
-      if (errors.length) throw new Error(errors.map(m=>`WGSL ${m.lineNum}:${m.linePos} ${m.message}`).join('\n'));
+      // Isolate the optional compute module. An unsupported compute entry
+      // must not invalidate the separated fragment shader or change solvers.
+      const prepareCompute = async () => {
+        const entry = await import('../shaders/media-prepass.wgsl?raw');
+        signal.throwIfAborted();
+        const label = key+' / cs_trace';
+        const module = await checkedModule(device,label,code+'\n'+entry.default);
+        signal.throwIfAborted();
+        // BeginMedia still gates the jet on emission.control.y. Both stages
+        // must use the same specialization for the disk and disk+jet paths.
+        const specialization = { ...constants, MEDIA_GROUP_SIZE, JET_ENABLED: 1 };
+        const [trace,edges] = await Promise.allSettled([
+          device.createComputePipelineAsync({
+            label, layout:device.createPipelineLayout({ bindGroupLayouts:[layout,passes.mediaOutputs] }),
+            compute:{ module,entryPoint:'cs_trace',constants:specialization },
+          }),
+          SparseTrace.create(device,layout,background,passes.prepassLayout,key,module,specialization),
+        ]);
+        signal.throwIfAborted();
+        if (trace.status === 'rejected') throw trace.reason;
+        const media: MediaPrepass = { trace:trace.value,game:full.data.game };
+        if (edges.status === 'fulfilled') {
+          media.sparse = edges.value;
+        } else {
+          scene.computeWarning = '边缘补算管线失败，已改用分离变量片元补算。详情见控制台。';
+          console.warn('边缘补算管线不可用，保留计算预追踪与分离变量片元合成',key,edges.reason);
+        }
+        return media;
+      };
+      const compute = computeMedia ? prepareCompute().catch(error => {
+        scene.computeWarning = '吸积盘计算管线失败，已使用分离变量片元预计算。详情见控制台。';
+        if (!signal.aborted) console.warn('吸积盘计算管线不可用，继续使用分离变量片元预计算',key,error);
+        return undefined;
+      }) : undefined;
+      const module = await checkedModule(device,key,code);
       signal.throwIfAborted();
       const configs = [
         { entryPoint:scene.grid ? 'fs_grid_prepass' : 'fs_prepass', layouts:[layout], formats:['rgba32float','rgba16float'] },
         { entryPoint:scene.grid ? 'fs_grid_composite' : 'fs_composite', layouts:[layout,background,passes.prepassLayout], formats:['rgba16float'] },
       ];
-      const [prepass,composite] = await Promise.all(configs.map(config=>device.createRenderPipelineAsync({
+      const render = Promise.all(configs.map(config=>device.createRenderPipelineAsync({
         label: `${key} / ${config.entryPoint}`,
         layout: device.createPipelineLayout({ bindGroupLayouts: config.layouts }),
         vertex: { module,entryPoint:'vs_main' },
         fragment: { module,entryPoint:config.entryPoint,constants,
           targets:config.formats.map(format=>({ format:format as GPUTextureFormat })) },
       })));
+      const [[prepass,composite],media] = await Promise.all([render,compute]);
       signal.throwIfAborted();
+      scene.compute = media;
       // Lens frames always use the composite, including full-resolution tracing.
       scene.prepass = prepass;
       scene.composite = composite;
@@ -161,8 +246,8 @@ export class OptionalScene {
       if (this.phases?.size !== size) {
         this.releasePhases();
         this.phases = device.createBuffer({ label:'Grid crossing phases',size,usage:GPUBufferUsage.STORAGE });
-        this.full = full.withExtras(layout,this.phases);
-        this.half = half.withExtras(layout,this.phases);
+        this.full = full.withExtras(layout,{buffer:this.phases},...this.grid.noise);
+        this.half = half.withExtras(layout,{buffer:this.phases},...this.grid.noise);
       }
     }
     if (this.system && (this.members !== p.holes || this.count !== p.holeCount || this.time !== p.binaryTime)) {
@@ -171,10 +256,14 @@ export class OptionalScene {
       this.count = p.holeCount;
       this.time = p.binaryTime;
     }
-    passes.encodePrepared(encoder,target,this.full,this.half,background,p.prepass,true,this.prepass,this.composite);
+    const media = p.prepass && p.spatialGrid <= 0 ? this.compute : undefined;
+    if (!media) this.compute?.sparse?.release();
+    passes.encodePrepared(encoder,target,this.full,this.half,background,p.prepass,true,
+      this.prepass,this.composite,media);
   }
 
   releasePhases(): void {
+    this.compute?.sparse?.release();
     this.phases?.destroy();
     this.phases = undefined;
   }
@@ -184,6 +273,23 @@ export class OptionalScene {
     this.system?.destroy();
     this.orbit?.destroy();
   }
+}
+
+async function checkedModule(device: GPUDevice, label: string, code: string): Promise<GPUShaderModule> {
+  // Pop before awaiting so parallel variant builds never share a scope.
+  device.pushErrorScope('validation');
+  let module: GPUShaderModule;
+  try {
+    module = device.createShaderModule({ label,code });
+  } catch (error) {
+    await device.popErrorScope();
+    throw error;
+  }
+  const [validation,info] = await Promise.all([device.popErrorScope(),module.getCompilationInfo()]);
+  const errors = info.messages.filter(m=>m.type==='error');
+  if (errors.length) throw new Error(errors.map(m=>`WGSL ${m.lineNum}:${m.linePos} ${m.message}`).join('\n'));
+  if (validation) throw new Error(validation.message);
+  return module;
 }
 
 async function loadOrbit(base: string,signal: AbortSignal): Promise<Float32Array<ArrayBuffer>> {

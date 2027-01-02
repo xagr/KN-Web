@@ -212,9 +212,9 @@ fn FarBoundPotential(r: f32, o: TransportOrbit) -> f32 {
     let scale = o.e * o.e * r * r * r * r + abs(o.b) * r * r + abs(o.k) * (abs(r) + abs(o.q2));
     if (abs(value) > 8e-6 * scale) { return value; }
 
-    let width = PairAdd(vec2f(TRACE_BOUNDARY, 0.0), vec2f(-100.0, 0.0));
+    let width = PairAdd(vec2f(SeparatedBoundary(), 0.0), vec2f(-100.0, 0.0));
     let u = PairDiv(PairAdd(vec2f(abs(r), 0.0), vec2f(-100.0, 0.0)), width);
-    let v = PairDiv(PairAdd(vec2f(TRACE_BOUNDARY, 0.0), vec2f(-abs(r), 0.0)), width);
+    let v = PairDiv(PairAdd(vec2f(SeparatedBoundary(), 0.0), vec2f(-abs(r), 0.0)), width);
     let u2 = PairMul(u, u);
     let v2 = PairMul(v, v);
     var tail = PairAdd(PairMul(v2, v2), PairMul(vec2f(7.0, 0.0), PairMul(u, PairMul(v2, v))));
@@ -240,7 +240,7 @@ fn ExtendFarBounds(cameraR: f32, o: TransportOrbit, initial: vec2f) -> vec2f {
         var last = previous;
         var previousSlope = side*FarRadialPotential(side*previous,o).y;
         for (var cell=1; cell<=64; cell++) {
-            let radius = mix(100.0,TRACE_BOUNDARY,f32(cell)/64.0);
+            let radius = mix(100.0,SeparatedBoundary(),f32(cell)/64.0);
             let slope = side*FarRadialPotential(side*radius,o).y;
             let bracket = (slope<0.0) != (previousSlope<0.0);
             var stationary = radius;
