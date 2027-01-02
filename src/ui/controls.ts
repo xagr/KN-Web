@@ -1,7 +1,19 @@
+import { traceAvailability } from '../renderer/trace-availability.ts';
+import { separatedDiagnostic } from '../renderer/optional-scenes.ts';
 import { bindSystems } from './systems.ts';
-import { PARAMETER_LIMITS, applyEmissionPreset, setParameter, type NumericParameter, type Parameters } from '../physics/parameters.ts';
+import { PARAMETER_LIMITS, diagnosticMode, applyEmissionPreset, setParameter, type NumericParameter, type Parameters } from '../physics/parameters.ts';
 
-export function bindControls(parameters: Parameters, actions: { reset?: () => void; boost?: (direction: 'look' | 'velocity') => boolean } = {}): { sync: () => void; dispose: () => void } {
+const separatedNotes = [
+  '',
+  '绿色标出被视界捕获的光线，青色标出其他终止位置。',
+  '红色通道表示通过类光检查，绿色表示观者能量为负，蓝色表示能量大小。单位正能量的类光光线呈洋红色。',
+  '蓝到红表示计划的角向积分步数由少到多，128 步为中点。纯解析旋转为 0 步。',
+  '蓝到红表示天空频移因子由小到大，紫色对应无频移。',
+  '棋盘格只显示在光线击中的致密星表面。',
+  '下半屏的背景亮度乘以引力透镜的面积放大率，上半屏保留原亮度。',
+];
+
+export function bindControls(parameters: Parameters, actions: { reset?: () => void; boost?: (direction: 'look' | 'velocity') => boolean } = {}): { sync: (pipeline?: string) => void; dispose: () => void } {
   const controller = new AbortController();
   const syncSystem = bindSystems(parameters,controller.signal,actions.reset);
   const diagnostic = document.querySelector<HTMLSelectElement>('#native-debug')!;
@@ -72,7 +84,7 @@ export function bindControls(parameters: Parameters, actions: { reset?: () => vo
     }
   };
   syncSizeControls();
-  for (const key of ['separated', 'imaginaryCharge', 'maximalExtension', 'specializeExtension', 'specializeDiagnostics', 'specializeRadiation', 'denseStarEnabled', 'diskEnabled', 'jetEnabled', 'manualVelocity', 'fitWindow', 'prepass', 'frequencyShift', 'postProcessing', 'taa', 'bloom'] as const) {
+  for (const key of ['separated', 'imaginaryCharge', 'maximalExtension', 'specializeExtension', 'specializeRadiation', 'denseStarEnabled', 'diskEnabled', 'jetEnabled', 'manualVelocity', 'fitWindow', 'prepass', 'frequencyShift', 'postProcessing', 'taa', 'bloom'] as const) {
     const input = document.querySelector<HTMLInputElement>(`[data-toggle="${key}"]`)!;
     input.checked = parameters[key];
     input.addEventListener('change', () => {
@@ -117,10 +129,46 @@ export function bindControls(parameters: Parameters, actions: { reset?: () => vo
     if (value === 0 || value === 1 || value === 2 || value === 3 || value === 4 || value === 5) parameters.debugView = value;
     if (value === 4) { parameters.nativeDebug = 3; diagnostic.value = '3'; }
   }, { signal: controller.signal });
+  const separated = document.querySelector<HTMLInputElement>('#separated')!;
+  const prepass = document.querySelector<HTMLInputElement>('#prepass-enabled')!;
+  const note = document.querySelector<HTMLElement>('#trace-note')!;
+  const stepOption = diagnostic.querySelector<HTMLOptionElement>('option[value="3"]')!;
+  const diagnosticNote = document.querySelector<HTMLElement>('#diagnostic-note')!;
+  // Follow the submitted pipeline so a temporary RK4 fallback is labelled correctly.
+  let pipeline = '';
+  let lastReason: string | undefined;
+  const syncTrace = () => {
+    const { lens, reason } = traceAvailability(parameters);
+    const mode = diagnosticMode(parameters);
+    const fullDiagnostic = lens && separatedDiagnostic(pipeline) && mode !== 0;
+    const explanation = fullDiagnostic ? '分离变量逐像素追踪。' + separatedNotes[mode] : '';
+    if (diagnosticNote.textContent !== explanation) {
+      diagnosticNote.textContent = explanation;
+      diagnosticNote.hidden = !explanation;
+    }
+    prepass.disabled = !lens || fullDiagnostic;
+    prepass.ariaDescription = fullDiagnostic ? '诊断使用全分辨率，已保留原设置。' : lens ? null : reason;
+    if (lastReason === reason) return;
+    lastReason = reason;
+    separated.disabled = Boolean(reason);
+    separated.ariaDescription = reason || null;
+    note.hidden = !reason;
+    note.textContent = !reason ? '' : reason + (lens ? '。已保留积分器偏好。' : '，已保留积分器和预计算设置。');
+  };
+  syncTrace();
+  const panel = document.querySelector('#diagnostics-panel')!;
+  panel.addEventListener('change',syncTrace,{ signal: controller.signal });
+  document.querySelector('#emission-preset')!.addEventListener('click',syncTrace,{ signal: controller.signal });
   return {
-    sync: () => {
+    sync: (submitted) => {
+      if (submitted && pipeline !== submitted) {
+        pipeline = submitted;
+        stepOption.textContent = pipeline.startsWith('separated') ? '3 · 角向积分步数'
+          : pipeline === 'auxiliary' ? '3 · 积分步数' : '3 · RK4 步数';
+      }
       syncSystem();
-      document.querySelector<HTMLInputElement>('#separated')!.checked = parameters.separated;
+      syncTrace();
+      separated.checked = parameters.separated;
       document.querySelector<HTMLInputElement>('#imaginary-charge')!.checked = parameters.imaginaryCharge;
       document.querySelector<HTMLInputElement>('[data-toggle="maximalExtension"]')!.checked = parameters.maximalExtension;
       syncPreset();

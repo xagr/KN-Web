@@ -14,6 +14,9 @@ const taaWeight = document.querySelector<HTMLElement>('#taa-weight')!;
 const observerStatus = document.querySelector<HTMLElement>('#observer-status')!;
 const integrator = document.querySelector<HTMLElement>('#integrator')!;
 const fps = document.querySelector<HTMLElement>('#fps')!;
+const solverWarning = document.querySelector<HTMLElement>('#solver-warning')!;
+const solverMessage = solverWarning.querySelector('p')!;
+const retrySolver = document.querySelector<HTMLButtonElement>('#retry-solver')!;
 const retry = document.querySelector<HTMLButtonElement>('#retry')!;
 const position = document.querySelector<HTMLElement>('#position')!;
 const direction = document.querySelector<HTMLElement>('#direction')!;
@@ -30,9 +33,19 @@ const controls = bindControls(parameters, { reset: () => renderer?.resetCamera()
 const events = new AbortController();
 const panel = document.querySelector<HTMLElement>('#diagnostics-panel')!;
 const panelToggle = document.querySelector<HTMLButtonElement>('#panel-toggle')!;
+function updatePanelLabel(): void {
+  panelToggle.textContent = !panel.hidden ? '收起面板'
+    : solverWarning.hidden ? '展开面板' : '展开面板 · 渲染警告';
+}
+function showSolverWarning(message: string): void {
+  if (solverMessage.textContent === message) return;
+  solverMessage.textContent = message;
+  solverWarning.hidden = !message;
+  updatePanelLabel();
+}
 function setPanelExpanded(expanded: boolean): void {
   panel.hidden = !expanded;
-  panelToggle.textContent = expanded ? '收起面板' : '展开面板';
+  updatePanelLabel();
   panelToggle.setAttribute('aria-expanded', String(expanded));
 }
 setPanelExpanded(true);
@@ -54,9 +67,11 @@ function start(): void {
   resolution.textContent = '—';
   prepassResolution.textContent = '—';
   integrator.textContent = '—';
+  integrator.title = '';
   showFps(null);
   taaWeight.textContent = '—';
   retry.hidden = true;
+  showSolverWarning('');
   verify.disabled = true;
   verification.textContent = '等待 GPU 回读';
 
@@ -70,20 +85,27 @@ function start(): void {
     },
     onStats: (stats) => {
       resolution.textContent = `${stats.width} × ${stats.height}`;
-      prepassResolution.textContent = stats.prepassEnabled ? `${stats.prepassWidth} × ${stats.prepassHeight}` : '关闭 · 全分辨率追踪';
+      prepassResolution.textContent = stats.pipeline === 'auxiliary' ? '不适用'
+        : stats.prepassEnabled ? `${stats.prepassWidth} × ${stats.prepassHeight}` : '关闭 · 全分辨率追踪';
       showFps(stats.fps);
       integrator.textContent = stats.integrator;
+      integrator.title = stats.pipeline;
+      showSolverWarning(stats.solverWarning);
       taaWeight.textContent = stats.temporalWeight === null ? '关闭' : `${(stats.temporalWeight*100).toFixed(2)}% 当前帧`;
       observerStatus.textContent = stats.observerStatus;
       position.textContent = stats.position.map((value) => value.toFixed(2)).join(', ');
       direction.textContent = stats.direction.map((value) => value.toFixed(3)).join(', ');
       elapsed.textContent = `${stats.time.toFixed(1)} s`;
-      controls.sync();
+      controls.sync(stats.pipeline);
     },
     onError: (message) => {
       showFps(null);
+      integrator.textContent = '—';
+      integrator.title = '';
+      prepassResolution.textContent = '—';
       status.textContent = message;
       status.dataset.state = 'error';
+      showSolverWarning('');
       retry.hidden = false;
       verify.disabled = true;
     },
@@ -101,6 +123,7 @@ function start(): void {
   void renderer.start();
 }
 
+retrySolver.addEventListener('click', () => renderer?.retrySolver(), { signal: events.signal });
 retry.addEventListener('click', start, { signal: events.signal });
 verify.addEventListener('click', async () => {
   verify.disabled = true;

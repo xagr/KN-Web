@@ -14,6 +14,10 @@
         <p class="eyebrow">KN / WEBGPU</p>
         <h1 id="title">Kerr-Newman 黑洞 <span>引力透镜</span></h1>
         <p id="status" role="status" aria-live="polite">正在初始化 WebGPU…</p>
+        <div id="solver-warning" role="alert" hidden>
+          <p></p>
+          <button id="retry-solver" type="button">重试分离变量管线</button>
+        </div>
         <details class="browser-help">
           <summary>浏览器兼容说明</summary>
           <p id="browser-support">需要支持 WebGPU 的浏览器与操作系统，并通过 HTTPS 或 localhost 访问。</p>
@@ -23,13 +27,14 @@
           <div><dt>输出</dt><dd id="resolution">—</dd></div>
           <div><dt>预计算</dt><dd id="prepass-resolution">—</dd></div>
           <div><dt>光线积分器</dt><dd id="integrator">—</dd></div>
-          <div title="每秒渲染帧数，可高于屏幕刷新率；与标签页标题同步。"><dt>FPS</dt><dd id="fps">—</dd></div>
+          <div title="GPU 完成的渲染帧数，按实际经过时间折算为每秒帧数。可高于屏幕刷新率。"><dt>FPS</dt><dd id="fps">—</dd></div>
           <div><dt>TAA 权重</dt><dd id="taa-weight">—</dd></div>
           <div><dt>运行时间</dt><dd id="elapsed">—</dd></div>
           <div><dt>位置 / Rs</dt><dd id="position">—</dd></div>
           <div><dt>方向</dt><dd id="direction">—</dd></div>
           <div><dt>相机模式</dt><dd id="camera-mode" role="status" aria-live="polite">轨道模式</dd></div>
         </dl>
+        <p class="note" id="trace-note" hidden></p>
         <div class="controls">
           <label for="scene">黑洞场景</label>
           <select id="scene">
@@ -74,22 +79,22 @@
           <select id="debug-view">
             <option value="3">KN 引力透镜</option>
             <option value="5">原背景（无引力）</option>
-            <option value="4">原步数诊断（DEBUG 3）</option>
+            <option value="4">步数诊断（模式 3）</option>
             <option value="1">相机方向 + 参考网格</option>
             <option value="2">参数颜色（M / a* / Q*）</option>
             <option value="0">UV 渐变</option>
           </select>
-          <label for="native-debug">原诊断模式</label>
-          <select id="native-debug">
+          <label for="native-debug">诊断模式</label>
+          <select id="native-debug" aria-describedby="diagnostic-note">
             <option value="0">0 · 正常渲染</option>
             <option value="1">1 · 追踪终止原因</option>
-            <option value="2">2 · 初始动量</option>
-            <option value="3">3 · 步数 / MaxStep</option>
+            <option value="2">2 · 初始四动量</option>
+            <option value="3">3 · 积分步数</option>
             <option value="4">4 · 天空频移</option>
-            <option value="5">5 · 致密星表面棋盘格</option>
+            <option value="5">5 · 致密星棋盘格</option>
             <option value="6">6 · 半屏放大率</option>
           </select>
-          <label for="specialize-diagnostics" title="最大延拓关闭且使用预计算时，加速诊断 3；盘、喷流、致密星也关闭时，加速诊断 6。关闭可对照原结果。">诊断渲染加速</label><input id="specialize-diagnostics" data-toggle="specializeDiagnostics" type="checkbox" />
+          <p id="diagnostic-note" hidden></p>
           <label for="background">背景</label>
           <select id="background">
             <option value="sky"> Universe 0</option>
@@ -127,14 +132,14 @@
           <label for="back-shift-max">频移上限</label><input id="back-shift-max" data-parameter="backShiftMax" type="number" step="0.1" />
           <label for="background-brightness">背景亮度倍率</label><input id="background-brightness" data-parameter="backgroundBrightness" type="number" step="0.1" />
           <label for="fov">水平 FOV / °</label><input id="fov" data-parameter="fovDegrees" type="number" step="1" />
-          <label for="separated" title="适用于单洞纯天空和两种空间网格，支持最大延拓、四维观者与裸奇点。吸积盘、喷流、致密星和诊断使用哈密顿 + RK4。关闭可对照原积分器。">优先分离变量</label><input id="separated" data-toggle="separated" type="checkbox" />
+          <label for="separated" title="单洞透镜、网格、吸积盘、喷流、致密星和诊断均支持分离变量，包括四维观者和最大延拓。关闭可对照 Hamilton + RK4。多洞使用联合场 RK4。">优先分离变量</label><input id="separated" data-toggle="separated" type="checkbox" />
           <label for="quality">质量系数</label><input id="quality" data-parameter="quality" type="number" step="0.25" />
           <label for="fit-window">跟随窗口尺寸</label><input id="fit-window" data-toggle="fitWindow" type="checkbox" />
           <label for="render-width">固定宽度 / px</label><input id="render-width" data-parameter="renderWidth" type="number" step="1" />
           <label for="render-height">固定高度 / px</label><input id="render-height" data-parameter="renderHeight" type="number" step="1" />
           <label for="prepass-enabled">半分辨率预计算</label><input id="prepass-enabled" data-toggle="prepass" type="checkbox" />
-          <label for="specialize-extension" title="关闭可对照优化前结果（稍慢）">关闭延拓时加速</label><input id="specialize-extension" data-toggle="specializeExtension" type="checkbox" />
-          <label for="specialize-radiation" title="仅喷流开启且盘、致密星、诊断、最大延拓关闭时生效；关闭可对照原结果">喷流单开加速</label><input id="specialize-radiation" data-toggle="specializeRadiation" type="checkbox" />
+          <label for="specialize-extension" title="仅用于 RK4。关闭可对照优化前结果">关闭延拓时加速</label><input id="specialize-extension" data-toggle="specializeExtension" type="checkbox" />
+          <label for="specialize-radiation" title="分离变量按盘、喷流和致密星的组合编译，关闭时共用完整材质管线。诊断始终使用完整管线。RK4 仅优化单开喷流的常规场景。">辐射组合加速</label><input id="specialize-radiation" data-toggle="specializeRadiation" type="checkbox" />
         </div>
         <details class="post-controls" id="emission-controls">
           <summary>吸积盘与喷流</summary>
@@ -172,7 +177,7 @@
             <label for="universe-sign">观者所在空间片</label><select id="universe-sign" data-extension="universeSign"><option value="1">正 r / Universe</option><option value="-1">负 r / Antiverse</option></select>
             <label for="universe-index">当前宇宙编号</label><select id="universe-index" data-extension="universeIndex"><option value="0">0</option><option value="1">1</option><option value="2">2</option></select>
           </div>
-          <p class="note">开启后可穿越视界和旋转盘面，显示三组宇宙及其反宇宙。纯天空、频移和彩色空间网格默认使用分离变量，关闭“优先分离变量”可对照 RK4。四维观者跨片与进入内视界时自动更新状态；也可手动选择起始片和宇宙。质量支持负值，Rs 按绝对值计算，原负质量几何与背景规则在最大延拓中生效。关闭后恢复正 r 黑洞模式。</p>
+          <p class="note">开启后可穿越视界和旋转盘面，显示三组宇宙及其反宇宙。单洞默认使用分离变量，关闭“优先分离变量”可对照 RK4。四维观者跨片与进入内视界时自动更新状态；也可手动选择起始片和宇宙。质量支持负值，Rs 按绝对值计算，原负质量几何与背景规则在最大延拓中生效。关闭后观者从正 r 片出发，光线遇视界停止。分离变量仍允许光线穿过旋转裸奇点的盘面。</p>
         </details>
         <details class="post-controls" id="dense-star-controls">
           <summary>致密星表面</summary>
@@ -184,7 +189,7 @@
             <label for="denseStarRedshiftColorExponent">表面频移 → 温度指数</label><input id="denseStarRedshiftColorExponent" data-parameter="denseStarRedshiftColorExponent" type="number" step="0.1" />
             <label for="denseStarRedshiftIntensityExponent">表面频移 → 亮度指数</label><input id="denseStarRedshiftIntensityExponent" data-parameter="denseStarRedshiftIntensityExponent" type="number" step="0.1" />
           </div>
-          <p class="note">勾选后将半径设为 2 Rs 可观察表面；0 表示无表面。有视界时半径须大于外视界，裸奇点允许任意非零半径。负半径表面需开启最大延拓，并满足原裸奇点启用规则。原模型以 6000 K 叠加噪声温度，自转随时间倍率演化；表面遮挡其后的天空、盘与喷流。原诊断 5 显示表面棋盘格。</p>
+          <p class="note">勾选后将半径设为 2 Rs 可观察表面；0 表示无表面。有视界时半径须大于外视界，裸奇点允许任意非零半径。旋转裸奇点的负半径表面可由分离变量追踪，RK4 需开启最大延拓。原模型以 6000 K 叠加噪声温度，自转随时间倍率演化；表面遮挡其后的天空、盘与喷流。原诊断 5 显示表面棋盘格。</p>
         </details>
         <details class="post-controls" id="observer-controls" open>
           <summary>四维观者控制</summary>
@@ -215,13 +220,13 @@
           <button id="verify" type="button" disabled>校验 GPU 参数</button>
         </div>
         <p id="verification" role="status" aria-live="polite">等待 GPU 回读</p>
-        <p class="note">原诊断 1 显示当前已启用追踪分支的终止颜色；2 的红通道检查类光条件、绿蓝通道表示局部方向；3 使用 Count/MaxStep，超预算可超过红端；4 只给逃逸到天空的光线上色；6 在画面下半屏乘面积放大率。quality 可直接输入 10 或更高，FOV 支持 0° 与 180° 之间的值。</p>
+        <p class="note">原诊断 1 显示当前已启用追踪分支的终止颜色；2 的红通道检查类光条件、绿蓝通道表示局部方向；3 在分离变量下显示计划角向步数 N/(N+128)，RK4 使用 Count/MaxStep；4 只给逃逸到天空的光线上色；6 在画面下半屏乘面积放大率。quality 可直接输入 10 或更高，FOV 支持 0° 与 180° 之间的值。</p>
         <p class="note">默认参数：质量 1490 万 M☉、自旋 0.998、电荷 0、水平 FOV 80°。启动与重置时，相机会逐渐靠近默认轨道。</p>
         <p class="note" id="input-help">点击画布后，T 切换自由视角。左键 / WASD 绕黑洞转，右键独立摆头，松手后惯性滑停；中键平滑回正，滚轮拉近 / 拉远黑洞，FOV 不变。</p>
         <p class="note" id="touch-help">触屏：单指拖动对应左键，双指同向拖动对应右键，双指捏合对应滚轮。轨道模式下，张开拉近、合拢拉远；可同时缩放和转动视角。</p>
         <p class="note">空间网格沿光线叠加在固定 r 曲面上，随局部拖曳旋转并遮挡背景。模式 1 显示局部频移颜色，模式 2 用青／绿／红区分远处、外视界附近与内视界附近的曲面；内层是否可见由原视界规则决定。时间倍率可暂停或反向网格运动。</p>
         <p class="note">沿 NPGS 类光测地线追踪至 Universe 0 星空。切换「原背景」比较透镜畸变，切换「方向网格」观察临界曲线附近的多重成像。支持静态、落体、速度及四维轨迹观者，吸积盘与喷流可在面板独立开启。背景颜色频移采用 NPGS 映射；关闭可对照贴图原色，背景亮度倍率仅在开启时生效。</p>
-        <p class="note">进入视界、预算耗尽或回转过多停止背景采样，保留已累计的盘、喷流与网格辐射（星空本身也有暗区）；观者无法保持类时速度时按原版输出黑色；紫色表示数值异常。超极限参数可追踪裸奇点的正 r 区域。</p>
+        <p class="note">进入视界、预算耗尽或回转过多停止背景采样，保留已累计的盘、喷流与网格辐射（星空本身也有暗区）；观者无法保持类时速度时按原版输出黑色；紫色表示数值异常。旋转裸奇点允许分离变量光线到达负 r 片。</p>
         <p class="note" id="observer-status"></p>
         <p class="note">落体模式改变当地观测标架，不自动移动相机。速度模式默认使用相机移动产生的平滑坐标速度；勾选「指定观者速度」可做固定位置对照，单位为 c。坐标速度是否可用由当地时空度规判断。四维模式将启用时的位置和速度作为初值，随后沿轨迹移动；鼠标调整头部朝向；此时 T 暂停使用，WASD / RF 改为推力控制。时间倍率控制推进，设为 0 可暂停，重置相机重新出发。</p>
         <p class="note">默认随窗口调整输出尺寸和画面比例，预计算宽高各为输出的一半。不额外乘 Retina 像素倍率。取消「跟随窗口尺寸」可设置固定宽高。关闭预计算可对照全分辨率追踪；分离变量使用至少 1 倍的质量系数，增大后会加密径向求积和角向积分。空间网格在预计算时缓存交点相位，对可能覆盖网格线的像素重新追踪。关闭「优先分离变量」可对照原积分器。距离用 Rs 归一化，固定相机 Rs 坐标时，单独改变太阳质量不会改变透镜形状。</p>

@@ -10,3 +10,5 @@ tests/*
 !tests/scenes.test.mjs
 tools/
 计划.md
+AGENTS.md
+GUIDE.md

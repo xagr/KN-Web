@@ -1,7 +1,7 @@
 interface FrameLoopCallbacks {
-  draw: (time: number) => void;
+  draw: (time: number) => void | ((completed: number) => void);
   waitForGpu: () => Promise<unknown>;
-  completed: (time: number) => void;
+  completed: (time: number, fpsUpdated: boolean) => void;
   failed: (error: unknown) => void;
 }
 
@@ -17,6 +17,7 @@ export class FrameLoop {
   private inFlight = 0;
   private faulted = false;
   private generation = 0;
+  private fps = new CompletedFpsCounter();
   private readonly callbacks: FrameLoopCallbacks;
   private readonly now: () => number;
   private readonly channel: MessageChannel;
@@ -41,9 +42,18 @@ export class FrameLoop {
     this.schedule();
   }
 
+  get completedFps(): number | null { return this.fps.value; }
+
+  // Draw can switch pipelines while a previous submission is still in flight.
+  // Its completion must stay with the window it was submitted in.
+  resetFps(): void {
+    this.fps = new CompletedFpsCounter();
+  }
+
   pause(): void {
     this.running = false;
     this.generation++;
+    this.resetFps();
   }
 
   dispose(): void {
@@ -64,15 +74,18 @@ export class FrameLoop {
     this.inFlight++;
     const generation = this.generation;
     try {
-      this.callbacks.draw(this.now());
+      const onComplete = this.callbacks.draw(this.now());
       // Capture this submission's completion before scheduling another draw.
       // Each invocation owns one slot and counts exactly one rendered frame;
       // onSubmittedWorkDone also covers earlier work, which is not recounted.
+      const fps = this.fps;
       const completion = this.callbacks.waitForGpu();
       this.schedule();
       await completion;
       if (this.running && !this.disposed && this.generation === generation) {
-        this.callbacks.completed(this.now());
+        const time = this.now();
+        if (typeof onComplete === 'function') onComplete(time);
+        if (fps === this.fps) this.callbacks.completed(time, fps.completed(time));
       }
     } catch (error) {
       if (!this.disposed && !this.faulted) {
@@ -92,7 +105,7 @@ export class FrameLoop {
 // Completed rendering throughput, independent of the display refresh rate.
 // Normalize by actual elapsed time, including delayed completion callbacks.
 export class CompletedFpsCounter {
-  private previousTime = 0;
+  private previousTime?: number;
   private frames = 0;
   value: number | null = null;
 
@@ -103,6 +116,11 @@ export class CompletedFpsCounter {
   }
 
   completed(time: number): boolean {
+    // Match the replay measurement: N completions delimit N-1 intervals.
+    if (this.previousTime === undefined) {
+      this.reset(time);
+      return false;
+    }
     this.frames++;
     const elapsed = time - this.previousTime;
     if (elapsed < 1000) return false;

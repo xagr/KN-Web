@@ -1,4 +1,5 @@
-import { OptionalScene, optionalKey, horizonCompanion } from './optional-scenes.ts';
+import type { FrameCapture, FrameProbe } from './frame-probe.ts';
+import { OptionalScene, optionalKey, separatedDiagnostic, hamiltonKey, horizonCompanion, needsAntiverse } from './optional-scenes.ts';
 import singleScreen from '../shaders/single-screen.wgsl?raw';
 import prepassShader from '../shaders/prepass.wgsl?raw';
 import { radiationMask } from './radiation-variants.ts';
@@ -27,11 +28,11 @@ import { Background } from './background.ts';
 import cubemapMipShader from '../shaders/cubemap-mip.wgsl?raw';
 import { Camera, type CameraMode, type Vec3 } from '../camera/camera.ts';
 import { CameraInput } from '../camera/input.ts';
-import type { Parameters } from '../physics/parameters.ts';
+import { diagnosticMode, type Parameters } from '../physics/parameters.ts';
 import { UniverseState } from '../physics/universe-state.ts';
 import { UniformBuffers } from './buffers.ts';
 import { WEBGPU_REQUIREMENTS } from './webgpu-support.ts';
-import { FrameLoop, CompletedFpsCounter } from './frame-loop.ts';
+import { FrameLoop } from './frame-loop.ts';
 
 function sceneSource(screen = singleScreen, noiseLut = false): string {
   // The procedural definitions remain self-contained for RK4 and offline probes.
@@ -49,6 +50,8 @@ export interface RendererStats {
   prepassEnabled: boolean;
   fps: number | null;
   integrator: string;
+  solverWarning: string;
+  pipeline: string;
   temporalWeight: number | null;
   observerStatus: string;
   time: number;
@@ -72,9 +75,10 @@ export class Renderer {
   private prepassUniforms?: UniformBuffers;
   private halfSize: [number,number] = [1,1];
   private usePrepass = false;
+  private submittedPipeline = 'auxiliary';
+  private submittedDiagnostic: Parameters['nativeDebug'] = 0;
   private loop?: FrameLoop;
   private disposed = false;
-  private readonly fps = new CompletedFpsCounter();
   private lastStatsTime = -Infinity;
   private lastFrameTime?: number;
   private elapsedTime = 0;
@@ -84,6 +88,11 @@ export class Renderer {
   private uniforms?: UniformBuffers;
   private background?: Background;
   private readonly optional = new Map<string,OptionalScene>();
+  // Failures belong to this device and the requested variant, never to
+  // the user's preferred solver or to unrelated single-hole pipelines.
+  private readonly failedSeparated = new Set<string>();
+  private antiverseFailed = false;
+  private solverWarning = '';
   private activeKey = '';
   private activeScene?: OptionalScene;
   private lastHoles?: Parameters['holes'];
@@ -108,6 +117,7 @@ export class Renderer {
     private readonly parameters: Parameters,
     private readonly camera: Camera,
     private readonly callbacks: RendererCallbacks,
+    private readonly capture?: FrameCapture,
   ) {}
 
   async start(): Promise<void> {
@@ -122,7 +132,10 @@ export class Renderer {
       if (this.disposed) return;
       if (!adapter) throw new Error('浏览器提供了 WebGPU，但未能连接可用 GPU。请检查系统版本、显卡驱动和浏览器硬件加速设置，然后重试。');
 
-      const device = await adapter.requestDevice({ label: 'KN Phase 6 device' });
+      const timestamps = this.capture?.gpuTimestamps && adapter.features.has('timestamp-query');
+      const device = await adapter.requestDevice({ label: 'KN Phase 6 device',
+        requiredFeatures: timestamps ? ['timestamp-query'] : [],
+      });
       if (this.disposed) {
         device.destroy();
         return;
@@ -157,39 +170,43 @@ export class Renderer {
       if (this.disposed) { post.dispose(); return; }
       this.post = post;
 
-      if (this.parameters.scene === 'single' && this.parameters.maximalExtension) await this.loadExtensionBackground();
       if (this.disposed) return;
-      // Controls can change while the initial 92 pipelines compile.
+      // Controls can change while the initial pipelines compile.
       this.camera.setMass(this.parameters.massSolar);
+      const clock = this.capture?.fixedClock;
+      if (clock) {
+        this.elapsedTime = clock.elapsed;
+        this.simulationTime = clock.simulation;
+      }
       // Resolve again after each async load so a control change never draws
       // the first frame with an incompatible pipeline.
       while (!this.disposed) {
-        const key = optionalKey(this.parameters,this.camera.position);
-        if (!key || this.optional.has(key)) {
-          this.activeKey = key;
-          this.activeScene = this.optional.get(key);
-          break;
+        const key = this.sceneKey();
+        const pendingSky = this.pendingSky();
+        if (pendingSky || (key && !this.optional.has(key))) {
+          try {
+            if (pendingSky) await this.loadExtensionBackground(pendingSky);
+            else await this.loadScene(key);
+          } catch (error) {
+            if (!this.recoverLoad(key,pendingSky,error)) throw error;
+          }
+          continue;
         }
-        try {
-          await this.loadScene(key);
-        } catch (error) {
-          if (!key.startsWith('separated')) throw error;
-          console.warn('分离变量管线加载失败，改用哈密顿 + RK4',error);
-          this.parameters.separated = false;
-        }
+        this.activeKey = key;
+        this.activeScene = this.optional.get(key);
+        device.pushErrorScope('validation');
+        const submitted = this.draw();
+        const validationError = await device.popErrorScope();
+        if (submitted === false) continue;
+        if (validationError) throw new Error(validationError.message);
+        break;
       }
       if (this.disposed) return;
-
-      // Validate and finish the first submission before reporting readiness.
-      device.pushErrorScope('validation');
-      this.draw();
-      const validationError = await device.popErrorScope();
-      if (validationError) throw new Error(validationError.message);
       await device.queue.onSubmittedWorkDone();
       if (this.disposed) return;
       await this.verifyUniforms();
       if (this.disposed) return;
-      this.input = new CameraInput(this.canvas, this.camera, this.callbacks.onCameraMode, () => this.parameters.scene === 'single' && this.parameters.observerMode === -1, {
+      if (!clock) this.input = new CameraInput(this.canvas, this.camera, this.callbacks.onCameraMode, () => this.parameters.scene === 'single' && this.parameters.observerMode === -1, {
         toggle: () => { if (this.parameters.scene !== 'single') return; this.parameters.observerMode = this.parameters.observerMode === -1 ? 0 : -1;this.prepareTrajectory(); },
         scroll: notches => { this.parameters.observerThrust = scrollObserverThrust(this.parameters.observerThrust,notches); },
       });
@@ -200,13 +217,11 @@ export class Renderer {
       this.loop = new FrameLoop({
         draw: this.frame,
         waitForGpu: () => device.queue.onSubmittedWorkDone(),
-        completed: time => {
-          const updated = this.fps.completed(time);
+        completed: (time, updated) => {
           if (updated || time - this.lastStatsTime >= 500) this.reportStats(time);
         },
         failed: error => this.fail(error instanceof Error ? error.message : String(error)),
       });
-      this.fps.reset(performance.now());
       this.reportStats(performance.now());
       document.addEventListener('visibilitychange', this.onVisibilityChange);
       if (!document.hidden) this.loop.start();
@@ -271,7 +286,6 @@ export class Renderer {
     this.loop?.pause();
     this.lastFrameTime = undefined;
     this.realDeltaTime = 0;
-    this.fps.reset(performance.now());
     this.lastStatsTime = -Infinity;
     this.temporal.reset();
     if (this.disposed) return;
@@ -279,38 +293,38 @@ export class Renderer {
     if (!document.hidden && !this.sceneLoading) this.loop?.start();
   };
 
-  private readonly frame = (time: number): void => {
+  private readonly frame = (time: number): void | ((completed: number) => void) => {
     if (this.disposed) return;
     const p = this.parameters;
     // Select the exterior solver using the position we will actually draw.
     this.camera.setMass(p.massSolar);
     this.input?.update(this.lastFrameTime === undefined ? 0 : this.realDeltaTime);
-    const key = optionalKey(p,this.camera.position);
+    const key = this.sceneKey();
     const needScene = key !== '' && !this.optional.has(key);
-    const needSky = p.scene === 'single' && p.maximalExtension && !this.background!.extensionReady;
+    const needSky = this.pendingSky();
     if (needScene || needSky) {
       this.loop?.pause();
-      this.sceneLoading ??= (needScene ? this.loadScene(key) : this.loadExtensionBackground()).catch(error => {
-        if (!this.disposed) {
-          if (needScene) {
-            if (optionalKey(p,this.camera.position) === key) {
-              if (key.startsWith('separated')) p.separated = false;
-              else if (p.scene === 'single') p.imaginaryCharge = false;
-              else p.scene = 'single';
-            }
-            this.callbacks.onLoading(`场景加载失败：${error instanceof Error ? error.message : String(error)}。可重新选择以重试。`);
+      this.reportStats(time);
+      this.sceneLoading ??= (needScene ? this.loadScene(key) : this.loadExtensionBackground(needSky!)).catch(error => {
+        if (this.recoverLoad(key,needScene ? undefined : needSky,error)) return;
+        if (needScene) {
+          // A failed imaginary Hamilton pipeline cannot render as real charge.
+          if (p.scene === 'single') {
+            this.fail(`Hamilton 管线加载失败，请重新初始化以重试。${String(error)}`);
             return;
           }
-          this.parameters.maximalExtension = false;
-          this.callbacks.onLoading(`最大延拓星空加载失败：${error instanceof Error ? error.message : String(error)}。已关闭最大延拓，可重新开启以重试。`);
+          p.scene = 'single';
+          this.callbacks.onLoading(`场景加载失败：${String(error)}。可重新选择以重试。`);
+          return;
         }
+        p.maximalExtension = false;
+        this.callbacks.onLoading(`最大延拓星空加载失败：${String(error)}。已关闭最大延拓，可重新开启以重试。`);
       }).finally(() => {
         this.sceneLoading = undefined;
         if (this.disposed) return;
         this.lastFrameTime = undefined;
         this.realDeltaTime = 0;
         this.temporal.reset();
-        this.fps.reset(performance.now());
         this.reportStats(performance.now());
         if (!document.hidden) this.loop?.start();
       });
@@ -321,7 +335,8 @@ export class Renderer {
       this.lastExtension = p.maximalExtension;
       this.lastGrid = p.spatialGrid;
       this.temporal.reset();
-      this.fps.reset(time);
+      this.loop?.resetFps();
+      this.lastStatsTime = -Infinity;
     }
     if (this.activeKey !== key) {
       if (p.scene !== 'single' && this.trajectory) {
@@ -337,11 +352,11 @@ export class Renderer {
       this.activeScene?.releasePhases();
       this.activeKey = key;
       this.activeScene = this.optional.get(key);
-      this.fps.reset(time);
       this.temporal.reset();
       this.universe.reset();
     }
-    this.realDeltaTime = this.lastFrameTime === undefined ? 0 : Math.max(0, (time - this.lastFrameTime) / 1000);
+    this.realDeltaTime = this.capture?.fixedClock?.delta ??
+      (this.lastFrameTime === undefined ? 0 : Math.max(0, (time - this.lastFrameTime) / 1000));
     this.deltaTime = Math.min(0.05,this.realDeltaTime);
     this.lastFrameTime = time;
     this.elapsedTime += this.deltaTime;
@@ -357,13 +372,63 @@ export class Renderer {
       this.lastHoles = p.holes;
       this.lastCount = p.holeCount;
     }
-    this.draw();
+    const submitted = this.draw(this.capture?.begin(time,this.device!));
+    if (submitted !== false) return submitted;
   };
+
+  private sceneKey(): string {
+    const p = this.parameters;
+    const key = optionalKey(p,this.camera.position);
+    if (this.failedSeparated.has(key) || this.missingAntiverse()) {
+      return hamiltonKey(p);
+    }
+    return key;
+  }
+
+  private recoverLoad(key: string, sky: 'extended' | 'anti' | undefined, error: unknown): boolean {
+    if (this.disposed || (sky ? this.pendingSky() !== sky : this.sceneKey() !== key)) return true;
+    if (sky === 'extended' || !key.startsWith('separated')) return false;
+    this.recoverSolver(key,sky === 'anti' ? 'anti' : 'load',error);
+    this.callbacks.onLoading('WebGPU 运行中');
+    return true;
+  }
+
+  private recoverSolver(key: string, phase: 'anti' | 'load' | 'encode', error: unknown): void {
+    if (phase === 'anti') this.antiverseFailed = true;
+    else this.failedSeparated.add(key);
+    const p = this.parameters;
+    console.error('分离变量管线失败', {
+      key, phase, replacement: hamiltonKey(p) || 'rk4', prepass:p.prepass,
+      grid:p.spatialGrid, extension:p.maximalExtension, radiation:radiationMask(p),
+    },error);
+    this.temporal.reset();
+    this.loop?.resetFps();
+    this.lastStatsTime = -Infinity;
+  }
+
+  retrySolver(): void {
+    if (this.disposed || this.sceneLoading || !this.solverWarning) return;
+    const p = this.parameters;
+    const key = optionalKey(p,this.camera.position);
+    const failed = this.failedSeparated.delete(key);
+    if (needsAntiverse(p,this.camera.position)) this.antiverseFailed = false;
+    const scene = this.optional.get(key);
+    // A failed encoder may still have a cached, unusable pipeline. Rebuild
+    // only that variant on explicit retry, including the compute specialization.
+    if (scene && (failed || (this.activeScene === scene && scene.prepassWarning(p)))) {
+      scene.dispose();
+      this.optional.delete(key);
+      if (this.activeScene === scene) {
+        this.activeScene = undefined;
+        this.activeKey = '';
+      }
+    }
+  }
 
   private async loadScene(key: string): Promise<void> {
     this.callbacks.onLoading('正在准备场景并编译透镜管线…');
     const prepare = async (name: string) => {
-      if (!name || this.optional.has(name)) return;
+      if (!name || this.optional.has(name) || this.failedSeparated.has(name)) return;
       const scene = await OptionalScene.create(name,this.device!,this.uniforms!,this.prepassUniforms!,
         this.background!.layout,this.scene!,sceneSource,this.loading.signal,import.meta.env.BASE_URL);
       if (this.disposed) { scene.dispose(); return; }
@@ -377,15 +442,33 @@ export class Renderer {
     if (!this.disposed) this.callbacks.onLoading('WebGPU 运行中');
   }
 
-  private async loadExtensionBackground(): Promise<void> {
-    this.callbacks.onLoading('正在加载最大延拓星空 · 0 / 30');
-    await this.background!.ensureExtension(count => {
-      if (!this.disposed) this.callbacks.onLoading(`正在加载最大延拓星空 · ${count} / 30`);
-    });
+  private missingAntiverse(): boolean {
+    return this.antiverseFailed && !this.background!.antiverseReady &&
+      needsAntiverse(this.parameters,this.camera.position);
+  }
+
+  private pendingSky(): 'extended' | 'anti' | undefined {
+    const p = this.parameters;
+    if (p.scene === 'single' && p.maximalExtension && !this.background!.extensionReady) return 'extended';
+    if (!this.antiverseFailed && !this.background!.antiverseReady && needsAntiverse(p,this.camera.position)
+        && this.sceneKey().startsWith('separated')) return 'anti';
+  }
+
+  private async loadExtensionBackground(kind: 'extended' | 'anti'): Promise<void> {
+    if (kind === 'anti') {
+      this.callbacks.onLoading('正在加载反宇宙星空…');
+      await this.background!.ensureAntiverse();
+    } else {
+      const total = this.background!.antiverseReady ? 24 : 30;
+      this.callbacks.onLoading(`正在加载最大延拓星空 · 0 / ${total}`);
+      await this.background!.ensureExtension(count => {
+        if (!this.disposed) this.callbacks.onLoading(`正在加载最大延拓星空 · ${count} / ${total}`);
+      });
+    }
     if (!this.disposed) this.callbacks.onLoading('WebGPU 运行中');
   }
 
-  private draw(): void {
+  private draw(probe?: FrameProbe): false | void | ((completed: number) => void) {
     this.camera.setMass(this.parameters.massSolar);
     const device = this.device!;
     // NPGS follows window size; macOS disables Retina framebuffer scaling.
@@ -394,7 +477,16 @@ export class Renderer {
     const requestedHeight = this.parameters.fitWindow ? this.canvas.clientHeight : this.parameters.renderHeight;
     const { full: [width,height], half } = renderSize(requestedWidth,requestedHeight,device.limits.maxTextureDimension2D);
     this.halfSize = half;
-    this.usePrepass = this.parameters.prepass && (this.parameters.debugView === 3 || this.parameters.debugView === 4);
+    const lens = this.parameters.debugView === 3 || this.parameters.debugView === 4;
+    const pipeline = !lens ? 'auxiliary' : this.activeScene ? this.activeKey : 'rk4';
+    const usePrepass = this.parameters.prepass && lens && !separatedDiagnostic(pipeline);
+    const diagnostic = lens ? diagnosticMode(this.parameters) : 0;
+    // The same pipeline can serve several unrelated diagnostic images.
+    const diagnosticChanged = this.submittedDiagnostic !== diagnostic;
+    if (diagnosticChanged) this.temporal.reset();
+    const changed = diagnosticChanged || this.submittedPipeline !== pipeline || this.usePrepass !== usePrepass ||
+      this.canvas.width !== width || this.canvas.height !== height;
+    this.usePrepass = usePrepass;
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
       this.canvas.height = height;
@@ -413,17 +505,49 @@ export class Renderer {
     this.uniforms!.upload();
     this.prepassUniforms!.upload();
 
+    if (this.capture) {
+      this.scene!.probe = this.post!.probe = probe;
+      probe?.encoding();
+    }
     const encoder = device.createCommandEncoder({ label: 'Fullscreen frame' });
-    if (this.activeScene && (this.parameters.debugView === 3 || this.parameters.debugView === 4)) {
-      this.activeScene.encode(device,this.scene!,encoder,this.post!.scene.createView(),
-        this.background!.bindGroup(this.parameters.background),this.parameters);
+    if (this.activeScene && lens) {
+      const target = this.post!.scene.createView();
+      const background = this.background!.bindGroup(this.parameters.background);
+      try {
+        this.activeScene.encode(device,this.scene!,encoder,target,background,this.parameters);
+      } catch (error) {
+        // Discard only the unfinished encoder. Keep the last presented frame,
+        // observer and device alive until the replacement can submit.
+        if (!this.activeKey.startsWith('separated') || probe) throw error;
+        this.recoverSolver(this.activeKey,'encode',error);
+        return false;
+      }
     } else this.scene!.encode(encoder,this.post!.scene.createView(),this.uniforms!.bindGroup,this.prepassUniforms!.bindGroup,
-      this.background!.bindGroup(this.parameters.background),this.usePrepass,(this.parameters.debugView === 3 || this.parameters.debugView === 4),this.parameters.spatialGrid,
-      this.parameters.nativeDebug !== 0 || this.parameters.debugView === 4,
+      this.background!.bindGroup(this.parameters.background),this.usePrepass,lens,this.parameters.spatialGrid,
+      diagnostic !== 0,
       this.parameters.diskEnabled || this.parameters.jetEnabled || this.parameters.denseStarEnabled,this.parameters.maximalExtension,this.parameters.specializeExtension,
-      this.parameters.debugView === 4 ? 3 : this.parameters.nativeDebug,this.parameters.specializeDiagnostics,radiationMask(this.parameters),this.parameters.specializeRadiation);
+      radiationMask(this.parameters),this.parameters.specializeRadiation);
     this.post!.encode(encoder, this.context!.getCurrentTexture().createView(), this.parameters, this.temporalFrame.weight, this.postActive);
+    probe?.resolve(encoder);
     device.queue.submit([encoder.finish()]);
+    // Report what was actually encoded, even if controls change while loading.
+    this.submittedPipeline = pipeline;
+    this.submittedDiagnostic = diagnostic;
+    const p = this.parameters;
+    if (lens && p.scene === 'single' && p.separated && !pipeline.startsWith('separated')) {
+      const cause = this.missingAntiverse()
+        ? '反宇宙星空加载失败' : '分离变量管线失败';
+      this.solverWarning = cause+'，已临时切换至 Hamilton + RK4。详情见控制台。';
+    } else {
+      this.solverWarning = lens && this.activeScene ? this.activeScene.prepassWarning(p) : '';
+    }
+    if (changed && this.loop) {
+      this.loop.resetFps();
+      this.lastStatsTime = -Infinity;
+    }
+    return probe?.submitted(this.submittedPipeline,
+      this.usePrepass ? half : null,this.uniforms!.data,this.prepassUniforms!.data,
+      this.postActive && this.parameters.taa ? this.temporalFrame.weight : null);
   }
 
   private reportStats(time: number): void {
@@ -432,9 +556,11 @@ export class Renderer {
     this.callbacks.onStats({
       width: this.canvas.width, height: this.canvas.height,
       prepassWidth: this.halfSize[0], prepassHeight: this.halfSize[1], prepassEnabled: this.usePrepass,
-      fps: this.fps.value,
-      integrator: this.parameters.debugView !== 3 && this.parameters.debugView !== 4 ? '—'
-        : this.activeKey.startsWith('separated') ? '分离变量' : '哈密顿 + RK4',
+      fps: this.loop?.completedFps ?? null,
+      pipeline: this.submittedPipeline,
+      solverWarning: this.solverWarning,
+      integrator: this.submittedPipeline === 'auxiliary' ? '—'
+        : this.submittedPipeline.startsWith('separated') ? '分离变量' : '哈密顿 + RK4',
       temporalWeight: this.postActive && this.parameters.taa ? this.temporalFrame.weight : null,
       observerStatus: this.trajectory ? (this.trajectory.stopped ? '四维轨迹已到当前可追踪范围边界；重置相机可重新出发。'
         : `四维轨迹${this.parameters.timeRate === 0 ? '已暂停' : '运行中'} · 固有时间 ${this.trajectory.properTime.toFixed(3)} Rs/c`) : '',
@@ -444,7 +570,8 @@ export class Renderer {
 
   private updateUniforms(): void {
     const camera = this.camera.basis();
-    const frame = { width: this.canvas.width, height: this.canvas.height, cameraVelocity: this.temporal.cameraVelocity(),
+    const frame = { width: this.canvas.width, height: this.canvas.height, prepass: this.usePrepass,
+      cameraVelocity: this.temporal.cameraVelocity(),
       tetrad: this.trajectory?.frame(camera),
       time: this.elapsedTime, simulationTime: this.simulationTime, deltaTime: this.deltaTime, jitter: this.temporalFrame.jitter, postProcessing: this.postActive };
     this.uniforms!.data.update(frame, this.parameters, camera);
